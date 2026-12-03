@@ -120,6 +120,8 @@ class MlifPlatform(CompilePlatform, TargetPlatform):
     garbage_collect = cfg(True, cast=str2bool)
     strip_strings = cfg(False, cast=str2bool)
     global_isel = cfg(False, cast=str2bool)
+    llvm_tune = cfg(None)
+    llvm_post_misched = cfg(None, cast=lambda value: None if value is None else str2bool(value))
     extend_attrs = cfg(False, cast=str2bool)
     OPTIONAL = {"llvm.install_dir", "srecord.install_dir", "iree.install_dir", "cmake.exe"}
 
@@ -367,6 +369,18 @@ class MlifPlatform(CompilePlatform, TargetPlatform):
             llvm_dir = Path(self.llvm_dir).resolve()
             assert llvm_dir.is_dir(), f"llvm.install_dir does not exist: {llvm_dir}"
             definitions["LLVM_DIR"] = llvm_dir
+            compile_flags = []
+            if self.llvm_tune:
+                compile_flags.append(f"-mtune={self.llvm_tune}")
+            if self.llvm_post_misched is not None:
+                enabled = str(self.llvm_post_misched).lower()
+                compile_flags.append(f"-mllvm -enable-post-misched={enabled}")
+            if compile_flags:
+                for key in ("EXTRA_CMAKE_C_FLAGS", "EXTRA_CMAKE_CXX_FLAGS"):
+                    existing = definitions.get(key, "")
+                    flags = existing.split(";") if isinstance(existing, str) else list(existing)
+                    flags.extend(flag for flag in compile_flags if flag not in flags)
+                    definitions[key] = ";".join(filter(None, flags))
         if self.optimize is not None:
             definitions["OPTIMIZE"] = self.optimize
         if self.debug_symbols is not None:

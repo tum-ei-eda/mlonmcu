@@ -61,6 +61,27 @@ def test_run_local_make_override(tmp_path):
     assert "-DWCA_USE_BUILTINS=1" not in config["flags"]
 
 
+def test_mlif_optional_tuning(tmp_path):
+    from mlonmcu.platform.mlif.mlif import MlifPlatform
+
+    default = MlifPlatform(config={"mlif.src_dir": tmp_path})
+    assert default.toolchain == "gcc"
+    platform = MlifPlatform(
+        config={
+            "mlif.src_dir": tmp_path,
+            "mlif.toolchain": "llvm",
+            "llvm.install_dir": tmp_path,
+            "mlif.llvm_tune": "seal5-wca-vex-pipeline-2casync",
+            "mlif.llvm_post_misched": False,
+        }
+    )
+    definitions = platform.get_definitions()
+    flags = definitions["EXTRA_CMAKE_C_FLAGS"]
+    assert "-mtune=seal5-wca-vex-pipeline-2casync" in flags
+    assert "-mllvm -enable-post-misched=false" in flags
+    assert platform.get_definitions()["EXTRA_CMAKE_C_FLAGS"] == flags
+
+
 def test_no_div_translation_preserves_software_division(tmp_path):
     cfg = {
         "compiler": "/var/tmp/ga87puy/llvm_wca/install/bin/clang",

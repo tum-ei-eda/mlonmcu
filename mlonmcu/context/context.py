@@ -563,7 +563,7 @@ class MlonMcuContext:
                 raise
 
         if session is not None:
-            raise ValueError("--session requires --resume or --retry")
+            raise ValueError("--session requires --resume, --retry or --rerun")
         if self.current_session is None or not self.current_session.active:
             return self.create_session(label=label, config=config, dest=dest)
         return self.current_session

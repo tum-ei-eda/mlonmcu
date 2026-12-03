@@ -103,9 +103,13 @@ def handle(args):
         handle_list_components(args)
     else:
         if getattr(args, "session", None) is not None and not any(
-            getattr(args, name, False) for name in ("resume", "retry")
+            getattr(args, name, False) for name in ("resume", "retry", "rerun")
         ):
-            raise ValueError("--session requires --resume or --retry")
+            raise ValueError("--session requires --resume, --retry or --rerun")
+        if getattr(args, "rerun", False):
+            from .replay import rerun
+
+            return rerun(args)
         if hasattr(args, "flow_func"):
             args.flow_func(args)
         else:

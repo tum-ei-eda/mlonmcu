@@ -468,6 +468,96 @@ def session_directory(workspace, index):
     return workspace / "temp/sessions" / str(index)
 
 
+def test_rerun_reloads_command_inputs_in_fresh_sessions(workspace, monkeypatch):
+    monkeypatch.chdir(workspace)
+    plan = write_plan(workspace)
+    invoke(
+        workspace,
+        "execute",
+        "--initializer",
+        "plan.yml",
+        "--until",
+        "build",
+        "--label",
+        "baseline",
+        "--parallel",
+        "2",
+        "-c",
+        "custom=original",
+        "run.stage_subdirs=True",
+    )
+    original = session_directory(workspace, 0)
+    original_report = (original / "report.csv").read_bytes()
+    assert calls(original) == ["load", "build"]
+    # Rerun must use current feature implementations and reload the input YAML.
+    plan.write_text(plan.read_text().replace("original", "edited"))
+    plugin = workspace / "plugins/extensions.py"
+    original_plugin_stat = plugin.stat()
+    plugin.write_text(plugin.read_text().replace('"Source": 42', '"Source": 43'))
+    import os
+
+    os.utime(plugin, ns=(original_plugin_stat.st_atime_ns, original_plugin_stat.st_mtime_ns))
+    (original / "runs/0/checkpoint.json").write_text("not a checkpoint")
+    other_cwd = workspace / "elsewhere"
+    other_cwd.mkdir()
+    monkeypatch.chdir(other_cwd)
+    invoke(workspace, "--rerun")
+    assert Path.cwd() == other_cwd
+    fresh = session_directory(workspace, 1)
+    assert calls(fresh) == ["load", "build"]
+    assert calls(original) == ["load", "build"]
+    assert (original / "report.csv").read_bytes() == original_report
+    report = pd.read_csv(fresh / "report.csv")
+    assert report["Comment"].tolist() == ["edited"]
+    assert report["Source"].tolist() == [43]
+    command = yaml.safe_load((fresh / "command.yml").read_text())
+    assert command["options"]["parallel"] == 2
+    assert command["options"]["until"] == "build"
+    assert command["cwd"] == str(workspace)
+    assert (fresh / "label.txt").read_text() == "baseline_rerun_1"
+    # Repeated reruns use a stable base label, not a growing chain of suffixes.
+    invoke(workspace, "--rerun")
+    assert (session_directory(workspace, 2) / "label.txt").read_text() == "baseline_rerun_2"
+    invoke(
+        workspace,
+        "execute",
+        "--rerun",
+        "baseline",
+        "--until",
+        "run",
+        "--parallel",
+        "1",
+        "-l",
+        "changed",
+        "-ccustom=overridden",
+    )
+    changed = session_directory(workspace, 3)
+    assert calls(changed) == ["load", "build", "compile", "run"]
+    config = read(changed / "runs/0/checkpoint.json")["config"]
+    assert config["custom"] == "overridden"
+    assert config["run.stage_subdirs"] == "True"
+    assert yaml.safe_load((changed / "command.yml").read_text())["options"]["parallel"] == 1
+
+
+def test_resume_and_rerun_select_nonlatest_session(workspace):
+    plan = write_plan(workspace)
+    invoke(workspace, "execute", "--initializer", str(plan), "--until", "load", "--label", "older")
+    invoke(workspace, "execute", "--initializer", str(plan), "--until", "build", "--label", "newer")
+    older, newer = (session_directory(workspace, index) for index in (0, 1))
+    invoke(workspace, "compile", "--resume", "older")
+    assert calls(older) == ["load", "build", "compile"]
+    assert calls(newer) == ["load", "build"]
+    with MlonMcuContext(path=workspace) as context:
+        assert [session.idx for session in context.sessions] == [0, 1]
+        assert context.find_session().idx == 1
+    # The recorded command after resume is self-contained and reruns fresh.
+    invoke(workspace, "--rerun", "0")
+    assert calls(session_directory(workspace, 2)) == ["load", "build", "compile"]
+    invoke(workspace, "run", "--resume", "--session", "1")
+    assert calls(newer) == ["load", "build", "compile", "run"]
+    assert calls(older) == ["load", "build", "compile"]
+
+
 def test_retry_selects_older_failed_session(workspace):
     directory, _ = start(workspace, comments=("bad",))
     (directory / "fail").touch()
@@ -481,3 +571,142 @@ def test_retry_selects_older_failed_session(workspace):
     assert calls(directory) == ["load", "build", "build", "compile", "run"]
     assert calls(newer) == ["load"]
     assert not (session_directory(workspace, 2)).exists()
+
+
+def test_session_selectors_reject_ambiguous_and_unknown_labels(workspace):
+    plan = write_plan(workspace)
+    for _ in range(2):
+        invoke(workspace, "load", "--initializer", str(plan), "--label", "duplicate")
+    with MlonMcuContext(path=workspace) as context:
+        with pytest.raises(RuntimeError, match="ambiguous.*0, 1"):
+            context.find_session("duplicate")
+        with pytest.raises(RuntimeError, match="No session matches"):
+            context.get_session(resume=True, session=17)
+        context.sessions[1].label = "0"
+        assert context.find_session("0").idx == 0
+        assert context.find_session("label:0").idx == 1
+    with pytest.raises(RuntimeError, match="ambiguous"):
+        invoke(workspace, "--rerun", "duplicate")
+    with pytest.raises(ValueError, match="not both"):
+        invoke(workspace, "run", "--resume", "0", "--session", "1")
+    with pytest.raises(ValueError, match="requires"):
+        invoke(workspace, "run", "--session", "0")
+    assert not session_directory(workspace, 2).exists()
+
+
+def test_custom_destinations_and_explicit_rerun_output(workspace):
+    plan = write_plan(workspace)
+    custom = workspace / "source-output"
+    invoke(workspace, "build", "--initializer", str(plan), "--dest", str(custom), "--label", "custom")
+    with MlonMcuContext(path=workspace) as context:
+        assert context.find_session(0).dir == custom
+    invoke(workspace, "--rerun", "custom")
+    assert calls(custom) == ["load", "build"]
+    assert calls(session_directory(workspace, 1)) == ["load", "build"]
+    explicit = workspace / "fresh-output"
+    invoke(workspace, "--rerun", "0", "--dest", str(explicit), "--label", "fresh")
+    assert calls(explicit) == ["load", "build"]
+    with MlonMcuContext(path=workspace) as context:
+        assert context.find_session("fresh").dir == explicit
+    with pytest.raises(ValueError, match="must be empty"):
+        invoke(workspace, "--rerun", "0", "--dest", str(custom))
+    assert not session_directory(workspace, 3).exists()
+    invoke(workspace, "run", "--resume", "0")
+    assert calls(custom) == ["load", "build", "compile", "run"]
+
+
+def test_selected_sessions_survive_automatic_cleanup(workspace):
+    plan = write_plan(workspace)
+    for label in ("older", "newer"):
+        invoke(workspace, "load", "--initializer", str(plan), "--label", label)
+    environment = workspace / "environment.yml"
+    config = yaml.safe_load(environment.read_text())
+    config["cleanup"] = {"auto": True, "keep": 1}
+    environment.write_text(yaml.safe_dump(config))
+    invoke(workspace, "--rerun", "older")
+    invoke(workspace, "build", "--resume", "older")
+    assert calls(session_directory(workspace, 0)) == ["load", "build"]
+    assert calls(session_directory(workspace, 1)) == ["load"]
+    assert calls(session_directory(workspace, 2)) == ["load"]
+
+
+def test_rerun_requires_recorded_cli_arguments(workspace):
+    start(workspace)
+    with pytest.raises(RuntimeError, match="no recorded CLI command"):
+        invoke(workspace, "--rerun")
+    assert not session_directory(workspace, 1).exists()
+
+
+def test_failed_setup_command_can_be_rerun_by_label(workspace):
+    # This intentionally incomplete environment has no model directories.
+    with pytest.raises(KeyError, match="models"):
+        invoke(workspace, "load", "unavailable-model", "--label", "setup-failure")
+    source = session_directory(workspace, 0)
+    assert (source / "command.yml").is_file()
+    assert not (source / "session.yml").exists()
+    with pytest.raises(KeyError, match="models"):
+        invoke(workspace, "--rerun", "setup-failure")
+    fresh = session_directory(workspace, 1)
+    assert (fresh / "command.yml").is_file()
+    assert (fresh / "label.txt").read_text() == "setup-failure_rerun_1"
+
+
+def test_cli_modes_are_mutually_exclusive(workspace):
+    from mlonmcu.cli.main import main
+
+    with pytest.raises(SystemExit) as error:
+        main(["flow", "run", "--rerun", "--retry", "--home", str(workspace)])
+    assert error.value.code == 2
+    assert not (workspace / "temp/sessions").exists()
+
+
+def test_rerun_in_fresh_cli_process(workspace, monkeypatch):
+    monkeypatch.chdir(workspace)
+    write_plan(workspace)
+    invoke(workspace, "execute", "--initializer", "plan.yml", "--until", "build", "--label", "from-process")
+    result = subprocess.run(
+        [sys.executable, "-m", "mlonmcu.cli.main", "flow", "--rerun", "from-process", "--home", str(workspace)],
+        cwd=Path(__file__).resolve().parents[3],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert calls(session_directory(workspace, 1)) == ["load", "build"]
+    assert calls(session_directory(workspace, 0)) == ["load", "build"]
+
+
+def test_rerun_preserves_logging_and_can_disable_noop(workspace):
+    import logging
+    from mlonmcu.logging import get_logger, set_log_level
+
+    plan = write_plan(workspace)
+    try:
+        invoke(workspace, "load", "--initializer", str(plan), "--noop", "--verbose", "--label", "dry")
+        assert not (session_directory(workspace, 0) / "runs/0/calls.txt").exists()
+        invoke(workspace, "--rerun")
+        assert get_logger().level == logging.DEBUG
+        assert not (session_directory(workspace, 1) / "runs/0/calls.txt").exists()
+        invoke(workspace, "--rerun", "dry", "--no-noop", "--quiet")
+        assert get_logger().level == logging.WARNING
+        assert calls(session_directory(workspace, 2)) == ["load"]
+    finally:
+        set_log_level(logging.INFO)
+
+
+def test_rerun_does_not_initialize_extensions_during_source_lookup(workspace):
+    plugin = workspace / "plugins/extensions.py"
+    plugin.write_text(plugin.read_text() + """
+@register_stage("replay_once_only")
+class Once(Source):
+    pass
+""")
+    plan = workspace / "once.yml"
+    plan.write_text(yaml.safe_dump({"runs": [{"pipeline": [{"id": "load", "uses": "replay_once_only"}]}]}))
+    invoke(workspace, "load", "--initializer", str(plan))
+    result = subprocess.run(
+        [sys.executable, "-m", "mlonmcu.cli.main", "flow", "--rerun", "--home", str(workspace)],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert calls(session_directory(workspace, 1)) == ["load"]

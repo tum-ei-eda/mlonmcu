@@ -50,7 +50,7 @@ interrupted before committing its checkpoint executes again. It may have already
 performed external actions, such as programming a board. Checkpoints record
 completed software work, not the current physical state of a device.
 
-``--resume`` and ``--retry`` are mutually exclusive. In a partially failing
+``--resume``, ``--retry`` and ``--rerun`` are mutually exclusive. In a partially failing
 session, ``--resume`` advances healthy stopped runs and retains failed runs
 without retrying them. ``--retry`` recovers the affected runs without advancing
 healthy ones beyond their previous endpoint. Supply a flow subcommand or
@@ -59,19 +59,68 @@ another process cannot be recovered concurrently. Dependency-lock records belong
 to crashed local processes are reclaimed automatically; records without verifiable
 ownership, including legacy records and other hosts, remain protected.
 
+Rerunning a command from scratch
+===============================
+
+``--rerun`` repeats a session's most recent recorded CLI flow command in a new
+session, starting every stage from scratch::
+
+    mlonmcu flow build aww --backend tflmi --target host_x86 --label experiment
+    mlonmcu flow --rerun
+
+No flow subcommand is required: the recorded endpoint, models/initializers,
+features, configuration, sweeps and execution options are reused. The original
+command's working directory is restored while the rerun executes, so relative
+model and initializer paths still work when invoked elsewhere. Initializer files
+and model groups are read again, and current extension implementations are
+loaded; rerun does not copy saved runs, artifacts or completed-stage state.
+Dependencies and explicitly configured shared tool caches remain available.
+
+Explicit options replace saved options. ``-c`` assignments are merged with saved
+``-c`` options, with later explicit assignments winning; sweep generators still
+apply unless overridden. A supplied flow subcommand changes the endpoint. For example::
+
+    mlonmcu flow run --rerun experiment --parallel 4 -c mlif.num_threads=2
+    mlonmcu flow execute --rerun 12 --until quantize
+
+Relative input/configuration overrides are interpreted in the recorded working
+directory; use absolute paths for files elsewhere. An explicit ``--initializer``
+replaces the saved model selection, and explicit model arguments replace the
+saved initializer selection. List options such as ``--feature`` replace the
+saved list rather than appending to it. Use ``--no-noop`` or ``--no-progress``
+to disable those saved flags; ``--quiet`` and ``--verbose`` override one another.
+
+Each rerun receives a new session ID and artifact directory. The old ``--dest``
+is discarded; an explicit new destination must be empty. The default report
+label is ``<original-label>_rerun_<new-id>`` to retain previous reports and keep
+labels unique. Use ``--label`` to choose another report name. Rerunning a rerun
+keeps the original base label rather than growing a chain of suffixes.
+
+Arguments are saved in ``command.yml`` after argument/initializer parsing and
+before model/component initialization, so later setup failures can also be
+rerun after fixing the problem.
+When a CLI resume/retry advances a session, its recorded command is updated to
+the new endpoint and options, retaining the original model and feature
+selections. A later rerun of that session therefore starts the updated command
+from scratch. All three modes are mutually exclusive. Sessions created before
+command recording was introduced, or exclusively through the Python API, have
+no original CLI arguments; rerun reports that limitation instead of guessing.
+
 Selecting a session
 ===================
 
-Both modes default to the latest session in the selected workspace. Pass a
+All three modes default to the latest session in the selected workspace. Pass a
 session ID or an exact **unique** label after the flag::
 
     mlonmcu flow compile --resume 12
     mlonmcu flow run --retry experiment
+    mlonmcu flow --rerun experiment
 
 Alternatively, use an explicit selector::
 
     mlonmcu flow compile --resume --session 12
     mlonmcu flow run --retry --session experiment
+    mlonmcu flow --rerun --session experiment
 
 ``--label`` names the resulting report/session; ``--session`` selects the source.
 A duplicate label is an error listing the matching IDs. Numeric selectors are

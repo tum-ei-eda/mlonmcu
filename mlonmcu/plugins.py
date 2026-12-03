@@ -34,5 +34,6 @@ def process_extensions(file, desc=None, skip_loaded=False):
         mod_name += f".{desc}"
     spec = importlib.util.spec_from_file_location(mod_name, file)
     mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    # Development reruns must see edits even when mtime/size match a cached .pyc.
+    exec(compile(path.read_bytes(), str(path), "exec"), mod.__dict__)
     _loaded_extensions.add(path)

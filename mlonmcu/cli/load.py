@@ -96,9 +96,15 @@ def _handle(args, context):
         dest=args.dest,
         session=getattr(args, "session", None),
     )
+    if getattr(args, "_rerun_label_base", None) and not args.label:
+        session.label = f"{args._rerun_label_base}_rerun_{session.idx}"
+    from .replay import record_command
+
+    record_command(args, context, session)
     if recovering:
         return
     for initializer in initializers:
+        initializer.config = {**context.environment.vars, **(initializer.config or {}), **new_config}
         session.add_run(initializer, ignore_idx=True)
     frontends = extract_frontend_names(args, context=context)
     postprocesses = extract_postprocess_names(args, context=context)

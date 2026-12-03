@@ -197,12 +197,14 @@ def add_flow_options(parser):
     flow_parser.add_argument(
         "-p",
         "--progress",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=False,
         help="Display progress bar (default: %(default)s)",
     )
     flow_parser.add_argument(
         "--noop",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=False,
         help="Skip processing of runs, just initialize (default: %(default)s)",
     )
     recovery = flow_parser.add_mutually_exclusive_group()
@@ -225,11 +227,19 @@ def add_flow_options(parser):
             "from their first incomplete stage"
         ),
     )
+    recovery.add_argument(
+        "--rerun",
+        nargs="?",
+        const=True,
+        default=False,
+        metavar="SESSION",
+        help="Repeat the selected session's saved command in a fresh session (default: latest)",
+    )
     flow_parser.add_argument(
         "--session",
         metavar="ID_OR_LABEL",
         default=None,
-        help="Source session ID or unique label for --resume or --retry",
+        help="Source session ID or unique label for --resume, --retry or --rerun",
     )
     flow_parser.add_argument(  # TODO: move to compile.py?
         "-l",
@@ -294,10 +304,10 @@ def add_model_options(parser):
 
 
 def flow_context(args):
-    """Preserve source sessions during recovery."""
+    """Preserve source sessions during recovery and command repetition."""
     from mlonmcu.context.context import MlonMcuContext
 
-    preserve = any(getattr(args, name, False) for name in ("resume", "retry"))
+    preserve = any(getattr(args, name, False) for name in ("resume", "retry", "rerun", "_rerun_source"))
     return MlonMcuContext(path=args.home, deps_lock="read", preserve_sessions=preserve)
 
 

@@ -27,12 +27,12 @@ from enum import Enum
 from pathlib import Path
 
 import filelock
+import yaml
 
 from mlonmcu.session.run import Run, RunInitializer, RunResult
 from mlonmcu.logging import get_logger
 from mlonmcu.report import Report
-from mlonmcu.config import filter_config
-from mlonmcu.config import str2bool
+from mlonmcu.config import Configurable, cfg, filter_config, str2bool
 
 from .run import RunStage
 from .rpc import RemoteConfig
@@ -50,21 +50,20 @@ class SessionStatus(Enum):  # TODO: remove?
     ERROR = 3
 
 
-class Session:
+class Session(Configurable):
     """A session which wraps around multiple runs in a context."""
 
-    DEFAULTS = {
-        "report_fmt": "csv",
-        # "process_pool": False,
-        "executor": "thread_pool",
-        "use_init_stage": False,
-        "cleanup_runs": False,
-        "shuffle": False,
-        "batch_size": 1,  # TODO: auto
-        "parallel_jobs": 1,
-        "rpc_tracker": None,
-        "rpc_key": None,
-    }
+    report_fmt = cfg("csv", cast=str)
+    executor = cfg("thread_pool", cast=str)
+    use_init_stage = cfg(False, cast=str2bool)
+    cleanup_runs = cfg(False, cast=str2bool)
+    ccache_cleanup = cfg(False, cast=str2bool)
+    shuffle = cfg(False, cast=str2bool)
+    batch_size = cfg(1, cast=int)
+    parallel_jobs = cfg(1, cast=int)
+    rpc_tracker = cfg(None)
+    rpc_key = cfg(None)
+    rpc_artifacts = cfg("none")
 
     def __init__(self, label=None, idx=None, archived=False, dest=None, config=None):
         self.timestamp = datetime.now().strftime("%Y%m%dT%H%M%S")
@@ -91,6 +90,8 @@ class Session:
         return None if self.dir is None else (self.dir / "runs")
 
     def __enter__(self):
+        if self.active:
+            return self
         if self.archived:
             logger.warning("Opening an already archived session is not recommended")
         else:
@@ -106,59 +107,11 @@ class Session:
         """get prefix property."""
         return f"[session-{self.idx}] " if self.idx else ""
 
-    @property
-    def report_fmt(self):
-        """get report_fmt property."""
-        return str(self.config["report_fmt"])
-
     # @property
     # def process_pool(self):
     #     """get process_pool property."""
     #     value = self.config["process_pool"]
     #     return str2bool(value) if not isinstance(value, (bool, int)) else value
-
-    @property
-    def executor(self):
-        """get executor property."""
-        return str(self.config["executor"])
-
-    @property
-    def use_init_stage(self):
-        """get use_init_stage property."""
-        value = self.config["use_init_stage"]
-        return str2bool(value) if not isinstance(value, (bool, int)) else value
-
-    @property
-    def shuffle(self):
-        """get shuffle property."""
-        value = self.config["shuffle"]
-        return str2bool(value) if not isinstance(value, (bool, int)) else value
-
-    @property
-    def cleanup_runs(self):
-        """get cleanup_runs property."""
-        value = self.config["cleanup_runs"]
-        return str2bool(value) if not isinstance(value, (bool, int)) else value
-
-    @property
-    def batch_size(self):
-        """get batch_size property."""
-        return int(self.config["batch_size"])
-
-    @property
-    def parallel_jobs(self):
-        """get parallel_jobs property."""
-        return int(self.config["parallel_jobs"])
-
-    @property
-    def rpc_tracker(self):
-        """get rpc_tracker property."""
-        return self.config["rpc_tracker"]
-
-    @property
-    def rpc_key(self):
-        """get rpc_key property."""
-        return self.config["rpc_key"]
 
     @property
     def needs_initializer(self):
@@ -211,10 +164,18 @@ class Session:
 
         merged = Report()
         merged.add(reports)
+        if getattr(self, "parent", None):
+            merged.pre_df["Session"] = self.idx
         return merged
 
-    def enumerate_runs(self):
+    def enumerate_runs(self, initialize=True):
         """Update run indices."""
+        if getattr(self, "recovering", False):
+            for run in self.runs:
+                if initialize and isinstance(run, Run):
+                    run.init_directory(parent=self.runs_dir)
+            self.next_run_idx = max(run.idx for run in self.runs) + 1
+            return
         # Find start index
         max_idx = -1
         for run in self.runs:
@@ -230,7 +191,8 @@ class Session:
             elif not run.archived:
                 run.idx = run_idx
                 # run.init_directory(session=self)
-                run.init_directory(parent=self.runs_dir)
+                if initialize:
+                    run.init_directory(parent=self.runs_dir)
                 run_idx += 1
                 last_run_idx = run.idx
         self.next_run_idx = run_idx
@@ -268,13 +230,27 @@ class Session:
         assert self.active, "Session needs to be opened first"
 
         assert len(self.runs) > 0, "List of runs is empty"
+        self.enumerate_runs(initialize=False)
+        if not getattr(self, "recovering", False):
+            self._save_manifest(until, "running")
+        if not self.needs_initializer:
+            self.runs = [run.realize(context=context) if isinstance(run, RunInitializer) else run for run in self.runs]
         self.enumerate_runs()
+        if getattr(self, "recovering", False):
+            self._save_manifest(until, "running")
+        from .checkpoint import write
+
+        for run in self.runs:
+            if isinstance(run, Run):
+                run.checkpoint_enabled = True
+                if not (run.dir / "checkpoint.json").exists():
+                    write(run, "ready")
         self.report = None
         assert num_workers > 0, "num_workers can not be < 1"
         remote_config = None
         if self.rpc_tracker:
             assert self.executor == "rpc"
-            remote_config = RemoteConfig(self.rpc_tracker, self.rpc_key)
+            remote_config = RemoteConfig(self.rpc_tracker, self.rpc_key, self.rpc_artifacts)
         else:
             assert self.executor != "rpc"
         scheduler = SessionScheduler(
@@ -294,13 +270,15 @@ class Session:
         )
         if noop:
             logger.info(self.prefix + "Skipping processing of runs")
-            scheduler.initialize(context=context)
-            return 0
+            if self.needs_initializer:
+                scheduler.initialize(context=context)
+            self._save_manifest(until, "stopped")
+            return True
 
         self.runs, self.results = scheduler.process(export=export, context=context)
         report = self.get_reports(results=self.results)
         scheduler.print_summary()
-        report = scheduler.postprocess(report, dest=self.dir)
+        report = scheduler.postprocess(report, dest=self.dir, context=context)
         report_file = Path(self.dir) / f"report.{self.report_fmt}"
         report.export(report_file)
         results_dir = context.environment.paths["results"].path
@@ -312,7 +290,6 @@ class Session:
             logger.info(self.prefix + "Cleaning up runs")
             count = 0
             for run in self.runs:
-                print("run", run, type(run), dir(run))
                 if hasattr(run, "cleanup_directories"):
                     run.cleanup_directories()
                     count += 1
@@ -321,7 +298,46 @@ class Session:
         if print_report:
             logger.info("Report:\n%s", str(report.df))
 
-        return scheduler.num_failures == 0
+        success = (
+            scheduler.num_failures == 0
+            and not any(res is not None and res.failing for res in self.results)
+            and not any(getattr(run, "_retry_pending", False) for run in self.runs)
+        )
+        self._save_manifest(until, "stopped" if success else "failed")
+        return success
+
+    def _save_manifest(self, until, status):
+        """Atomically record the plan and invocation outcome, including unstarted runs."""
+        runs = []
+        for run in self.runs:
+            initializer = run if isinstance(run, RunInitializer) else run.initializer()
+            runs.append(initializer._serialize()["runs"][0])
+        manifest = {
+            "version": 1,
+            "status": status,
+            "until": getattr(until, "name", str(until)),
+            "config": self.config,
+            "runs": runs,
+            "retry_pending": [run.idx for run in self.runs if getattr(run, "_retry_pending", False)],
+        }
+
+        if getattr(self, "parent", None):
+            manifest["parent"] = self.parent
+
+        # YAML initializers use string paths; checkpoint.json preserves typed state.
+        def plain(value):
+            if isinstance(value, Path):
+                return str(value)
+            if isinstance(value, dict):
+                return {key: plain(item) for key, item in value.items()}
+            if isinstance(value, (list, tuple, set)):
+                return [plain(item) for item in value]
+            return value
+
+        temporary = self.dir / "session.yml.tmp"
+        with temporary.open("w", encoding="utf-8") as handle:
+            yaml.safe_dump(plain(manifest), handle)
+        temporary.replace(self.dir / "session.yml")
 
     def discard(self):
         """Discard a run and remove its directory."""
@@ -358,7 +374,6 @@ class Session:
 
     def open(self):
         """Open this session."""
-        self.status = SessionStatus.OPEN
         self.opened_at = datetime.now()
         if self.dir is None:
             assert not self.archived
@@ -367,23 +382,26 @@ class Session:
         else:
             if not self.dir.is_dir():
                 self.dir.mkdir(parents=True)
-        # TODO: move to session.yml (label, timestamp,...)
-        label_file = self.dir / "label.txt"
-        with open(label_file, "w") as f:
-            f.write(self.label)
-        timestamp_file = self.dir / "timestamp.txt"
-        with open(timestamp_file, "w") as f:
-            f.write(self.timestamp)
-        self.session_lock = filelock.FileLock(os.path.join(self.dir, ".lock"))
+        if self.session_lock is None:
+            self.session_lock = filelock.FileLock(os.path.join(self.dir, ".lock"))
         try:
-            self.session_lock.acquire(timeout=10)
+            if not self.session_lock.is_locked:
+                self.session_lock.acquire(timeout=10)
         except filelock.Timeout as err:
-            raise RuntimeError("Lock on session could not be aquired.") from err
+            raise RuntimeError("Lock on session could not be acquired.") from err
+        self.status = SessionStatus.OPEN
+        (self.dir / "label.txt").write_text(self.label, encoding="utf-8")
+        (self.dir / "timestamp.txt").write_text(self.timestamp, encoding="utf-8")
         if not os.path.exists(self.runs_dir):
             os.mkdir(self.runs_dir)
 
     def close(self, err=None):
         """Close this run."""
+        # Workers have joined before the session closes. Keep the session lock
+        # while discarding the shared cache, never a workspace/global cache.
+        cache_dir = self.dir / "ccache"
+        if self.ccache_cleanup and cache_dir.is_dir() and not cache_dir.is_symlink():
+            shutil.rmtree(cache_dir)
         if err:
             self.status = SessionStatus.ERROR
         else:

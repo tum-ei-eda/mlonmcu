@@ -111,7 +111,9 @@ def handle_docker(args):
 def main(args=None):
     """Console script for mlonmcu."""
 
-    maybe_reexec_in_workspace_venv(args if args is not None else sys.argv[1:])
+    argv = list(args if args is not None else sys.argv[1:])
+    invocation_cwd = str(Path.cwd())
+    maybe_reexec_in_workspace_venv(argv)
 
     parser = argparse.ArgumentParser(
         description="ML on MCU Flow",
@@ -129,10 +131,13 @@ def main(args=None):
     env.get_parser(subparsers)
     models.get_parser(subparsers)
     postprocess.get_parser(subparsers)
-    if args:
-        args = parser.parse_args(args)
-    else:
-        args = parser.parse_args()
+    args = parser.parse_args(argv)
+    from .replay import explicit_options
+
+    args._argv = argv
+    args._cwd = invocation_cwd
+    args._parser = parser
+    args._explicit = explicit_options(parser, argv, args)
     handle_logging_flags(args)
     handle_docker(args)
 

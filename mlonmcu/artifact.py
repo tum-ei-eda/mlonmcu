@@ -184,6 +184,16 @@ class Artifact:
                 if self.path.is_file() or self.path.is_dir():
                     if skip_exported:
                         return
+        if extract and getattr(self, "_checkpoint_restored", False) and self._extracted_payload_matches(dest):
+            return
+        # Restored payloads live in immutable checkpoint storage. Avoid touching
+        # identical generated sources, which would force unnecessary recompiles.
+        if skip_exported and not extract and getattr(self, "_checkpoint_restored", False) and filename.is_file():
+            payload = (
+                self.content.encode("utf-8") if self.fmt in (ArtifactFormat.TEXT, ArtifactFormat.SOURCE) else self.raw
+            )
+            if payload is not None and filename.read_bytes() == payload:
+                return
         if self.fmt in [ArtifactFormat.TEXT, ArtifactFormat.SOURCE]:
             assert not extract, "extract option is only available for ArtifactFormat.MLF"
             with open(filename, "w", encoding="utf-8") as handle:
@@ -204,6 +214,37 @@ class Artifact:
         else:
             raise NotImplementedError
         self.path = filename if self.path is None else self.path
+
+    def _extracted_payload_matches(self, dest):
+        """Keep restored generated sources' timestamps when extraction is already intact."""
+        import io
+        import tarfile
+        import zipfile
+
+        try:
+            with tarfile.open(fileobj=io.BytesIO(self.raw)) as archive:
+                for member in archive.getmembers():
+                    path = dest / member.name
+                    if member.isfile():
+                        if not path.is_file() or path.read_bytes() != archive.extractfile(member).read():
+                            return False
+                    elif not path.exists():
+                        return False
+                return True
+        except tarfile.TarError:
+            try:
+                with zipfile.ZipFile(io.BytesIO(self.raw)) as archive:
+                    return all(
+                        (
+                            (dest / item.filename).is_dir()
+                            if item.is_dir()
+                            else (dest / item.filename).is_file()
+                            and (dest / item.filename).read_bytes() == archive.read(item)
+                        )
+                        for item in archive.infolist()
+                    )
+            except zipfile.BadZipFile:
+                return False
 
     def print_summary(self):
         """Utility to print information about an artifact to the cmdline."""

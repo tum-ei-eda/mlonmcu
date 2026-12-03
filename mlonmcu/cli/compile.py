@@ -44,7 +44,7 @@ def get_parser(subparsers):
 
 def _handle(args, context):
     handle_build(args, ctx=context)
-    if args.resume or getattr(args, "retry", False):
+    if args.resume or getattr(args, "retry", False) or getattr(args, "fork", False):
         return
     targets = extract_target_names(args, context=context)  # This will eventually be ignored below
     platforms = extract_platform_names(args, context=context)

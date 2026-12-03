@@ -164,6 +164,8 @@ class Session(Configurable):
 
         merged = Report()
         merged.add(reports)
+        if getattr(self, "parent", None):
+            merged.pre_df["Session"] = self.idx
         return merged
 
     def enumerate_runs(self, initialize=True):
@@ -318,6 +320,9 @@ class Session(Configurable):
             "runs": runs,
             "retry_pending": [run.idx for run in self.runs if getattr(run, "_retry_pending", False)],
         }
+
+        if getattr(self, "parent", None):
+            manifest["parent"] = self.parent
 
         # YAML initializers use string paths; checkpoint.json preserves typed state.
         def plain(value):

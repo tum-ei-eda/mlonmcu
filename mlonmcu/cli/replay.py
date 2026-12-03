@@ -11,7 +11,7 @@ import yaml
 
 from .common import flow_context, handle_logging_flags
 
-CONTROL_OPTIONS = {"resume", "retry", "rerun", "session"}
+CONTROL_OPTIONS = {"resume", "retry", "rerun", "fork", "fork_until", "session"}
 DISPATCH_OPTIONS = {"func", "flow_func", "subcommand", "subcommand2"}
 
 
@@ -99,7 +99,7 @@ def merge_options(base, args):
     if "initializer" in explicit:
         merged["models"] = []
     for name in CONTROL_OPTIONS:
-        merged[name] = None if name == "session" else False
+        merged[name] = None if name in ("session", "fork_until") else False
     return merged
 
 
@@ -107,7 +107,7 @@ def record_command(args, context, session):
     """Save before model/component initialization, so failed attempts can be repeated."""
     if not hasattr(args, "_parser"):
         return
-    recovering = args.resume or getattr(args, "retry", False)
+    recovering = args.resume or getattr(args, "retry", False) or getattr(args, "fork", False)
     previous = read_command(session) if recovering else None
     if recovering and previous is None:
         # A run plan cannot reconstruct the original arguments, sweeps and cwd.
@@ -123,7 +123,7 @@ def record_command(args, context, session):
     options["subcommand2"] = args.subcommand2
     options["home"] = str(Path(context.environment.home).resolve())
     for name in CONTROL_OPTIONS:
-        options[name] = None if name == "session" else False
+        options[name] = None if name in ("session", "fork_until") else False
     label_base = getattr(args, "_rerun_label_base", None) if not args.label else args.label
     if not label_base:
         label_base = previous.get("label_base", session.label) if previous else session.label

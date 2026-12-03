@@ -102,14 +102,102 @@ rerun after fixing the problem.
 When a CLI resume/retry advances a session, its recorded command is updated to
 the new endpoint and options, retaining the original model and feature
 selections. A later rerun of that session therefore starts the updated command
-from scratch. All three modes are mutually exclusive. Sessions created before
+from scratch. All four modes are mutually exclusive. Sessions created before
 command recording was introduced, or exclusively through the Python API, have
 no original CLI arguments; rerun reports that limitation instead of guessing.
+
+Forking from completed work
+===========================
+
+``--fork SESSION`` creates a new independent session that inherits committed
+stages from a parent, then executes only missing stages through the requested
+endpoint::
+
+    mlonmcu flow build aww --backend tflmi --target host_x86 --label prepared
+    mlonmcu flow run --fork prepared --label measurement
+
+The child skips loading/building and compiles/runs in its own directory. The
+parent keeps its original ID, artifacts and results. IDs, unique labels and
+``--session`` work as for other modes. Bare ``--fork`` selects the latest session.
+Forking a parent that is currently running is rejected; closed failed/interrupted
+parents can supply their committed work. Uncommitted stages and unstarted runs
+execute in the child, without inheriting failure flags or partial mutations.
+
+By default, all committed stages are retained. If the parent already completed
+the requested endpoint, no stages execute. To experiment with later stages of a
+completed session, specify the last stage to inherit::
+
+    mlonmcu flow run --fork prepared --fork-until build --label different-compiler \
+        -c mlif.optimize=3
+
+``--fork-until`` is inclusive; later artifacts, metrics, timing and reports are
+discarded from the child's execution state. ``nop`` inherits no executed stages.
+The selected prefix must have completed in every parent run. Each stage boundary
+now saves ``stage_checkpoints/<stage>.json``, including component and extension
+state at that point. These snapshots prevent a later stage's changes from
+leaking into a fork of an earlier stage. Parents without historical snapshots
+can still supply their current committed state, but an unavailable earlier
+boundary is an error rather than an approximation.
+
+Run configuration overrides require an explicit ``--fork-until``. Choose a
+boundary **before every stage affected by the changed configuration**; the tool
+does not infer dependencies between arbitrary configuration keys and stages.
+Session/scheduling overrides do not need a cutoff. Component, frontend, feature
+and pipeline selections are inherited; a previously unspecified backend/target
+may be added as with resume, but existing selections cannot be replaced.
+
+This implementation uses copying, not parent fallback:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Policy
+     - Consequence
+   * - Copy committed artifacts (implemented)
+     - More disk usage; parent cleanup cannot remove the child's inherited inputs.
+   * - Child-first lookup with parent fallback (not implemented)
+     - Less copying; requires retaining/locking parents and managing dependency chains.
+
+Registered artifacts, including optional artifacts and externally stored
+``PATH`` artifacts, are copied without hard links. Checkpoint paths, variant
+lineage, metrics, cached postprocessed reports, component state and extension
+state are relocated to the child. Inherited files are exported before extension
+restore hooks or later stages use them. Child reports use the child's session ID;
+``parent_report.csv``/``parent_report.xlsx`` retain the parent's original report
+as provenance. Normal child reports are regenerated from the inherited prefix
+and new results. Parent ID, label, directory, copy policy and cutoff are recorded
+in the child's ``session.yml`` under ``parent``. Forks of forks remain independent.
+Default labels use ``<base-label>_fork_<new-id>``; ``--label`` overrides this.
+An explicit ``--dest`` must be empty and outside the parent directory.
+
+Compiler build trees, opaque scratch files and CMake caches are **not** copied:
+these often contain non-relocatable absolute paths. Compilation starts in the
+child's own platform directory; configured build/project directories are isolated
+there too. Platforms that need a full SDK project for flashing/execution should
+fork before compilation so the child creates that project itself. Artifact
+payload bytes are preserved, not rewritten; if generated source embeds absolute
+parent paths, fork before its generating stage. Archives with absolute/traversing
+member paths or links are rejected. Extensions must declare required files as
+artifacts and use relocatable paths in their saved state; unregistered scratch
+files cannot be reconstructed. The workspace's model/component registry,
+dependencies and original input configuration remain required.
+
+Fork continuation supports thread and process executors. Invalid/missing/changed
+parent artifacts fail validation before child allocation. A copy failure leaves
+an explicitly marked incomplete child; resume/retry will reject it. Fix the
+copy problem and fork the original parent again. No parent fallback or silent
+stage replay occurs. ``--fork`` is mutually exclusive with resume/retry/rerun.
+A rerun of a CLI-created child starts its recorded command from scratch, without
+inheriting the fork again; parents without recorded CLI arguments retain the
+existing rerun limitation.
+
+Python callers can use ``context.get_session(fork=12, fork_until="build")``
+(or ``fork=True, session="prepared"``); it returns an open child session.
 
 Selecting a session
 ===================
 
-All three modes default to the latest session in the selected workspace. Pass a
+All four modes default to the latest session in the selected workspace. Pass a
 session ID or an exact **unique** label after the flag::
 
     mlonmcu flow compile --resume 12
@@ -121,6 +209,8 @@ Alternatively, use an explicit selector::
     mlonmcu flow compile --resume --session 12
     mlonmcu flow run --retry --session experiment
     mlonmcu flow --rerun --session experiment
+
+    mlonmcu flow run --fork --session experiment
 
 ``--label`` names the resulting report/session; ``--session`` selects the source.
 A duplicate label is an error listing the matching IDs. Numeric selectors are

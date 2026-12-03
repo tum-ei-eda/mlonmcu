@@ -207,6 +207,15 @@ def publish(run, data):
     temporary.replace(path)
     if data["completed"]:
         (run.dir / "checkpoint_required").touch(exist_ok=True)
+    if data["status"] in ("ready", "complete"):
+        stage = data["completed"][-1].lower() if data["completed"] else "nop"
+        history = run.dir / "stage_checkpoints" / f"{stage}.json"
+        history.parent.mkdir(exist_ok=True)
+        pending = history.with_suffix(".json.tmp")
+        # Preserve state at the boundary, rather than trimming a later snapshot
+        # whose component config/extension state may have changed since then.
+        pending.write_bytes(path.read_bytes())
+        pending.replace(history)
 
 
 def restore(run, path):
@@ -268,6 +277,11 @@ def restore(run, path):
         run.report = Report()
         for name, value in data["report"].items():
             setattr(run.report, name, pd.read_json(StringIO(value), orient="split", dtype=False, convert_dates=False))
+    if data.get("materialized"):
+        # Consumers may read exported metadata/code directories, not only the
+        # bound Artifact.path objects. Populate these before extension hooks.
+        for stage in run.completed_stages:
+            run.export_stage(stage, optional=True)
     for name, state in data.get("extensions", {}).items():
         stage = run.pipeline.resolve(name)
         STAGES[run.pipeline.specs[stage]["uses"]]().restore_state(run, state)

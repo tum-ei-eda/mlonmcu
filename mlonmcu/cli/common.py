@@ -235,11 +235,25 @@ def add_flow_options(parser):
         metavar="SESSION",
         help="Repeat the selected session's saved command in a fresh session (default: latest)",
     )
+    recovery.add_argument(
+        "--fork",
+        nargs="?",
+        const=True,
+        default=False,
+        metavar="SESSION",
+        help="Copy a parent's committed stages into a new independent session (default: latest)",
+    )
+    flow_parser.add_argument(
+        "--fork-until",
+        default=None,
+        metavar="STAGE",
+        help="Inherit completed stages through STAGE, dropping later parent results",
+    )
     flow_parser.add_argument(
         "--session",
         metavar="ID_OR_LABEL",
         default=None,
-        help="Source session ID or unique label for --resume, --retry or --rerun",
+        help="Source session ID or unique label for --resume, --retry, --rerun or --fork",
     )
     flow_parser.add_argument(  # TODO: move to compile.py?
         "-l",
@@ -307,7 +321,7 @@ def flow_context(args):
     """Preserve source sessions during recovery and command repetition."""
     from mlonmcu.context.context import MlonMcuContext
 
-    preserve = any(getattr(args, name, False) for name in ("resume", "retry", "rerun", "_rerun_source"))
+    preserve = any(getattr(args, name, False) for name in ("resume", "retry", "rerun", "fork", "_rerun_source"))
     return MlonMcuContext(path=args.home, deps_lock="read", preserve_sessions=preserve)
 
 

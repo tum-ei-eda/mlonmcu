@@ -103,9 +103,11 @@ def handle(args):
         handle_list_components(args)
     else:
         if getattr(args, "session", None) is not None and not any(
-            getattr(args, name, False) for name in ("resume", "retry", "rerun")
+            getattr(args, name, False) for name in ("resume", "retry", "rerun", "fork")
         ):
-            raise ValueError("--session requires --resume, --retry or --rerun")
+            raise ValueError("--session requires --resume, --retry, --rerun or --fork")
+        if getattr(args, "fork_until", None) is not None and not getattr(args, "fork", False):
+            raise ValueError("--fork-until requires --fork")
         if getattr(args, "rerun", False):
             from .replay import rerun
 

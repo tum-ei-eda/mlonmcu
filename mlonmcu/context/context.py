@@ -464,7 +464,9 @@ class MlonMcuContext:
             raise RuntimeError(f"Session label {selector!r} is ambiguous (IDs: {ids}); select an ID")
         return matches[0]
 
-    def get_session(self, label="", resume=False, config=None, dest=None, retry=False, session=None) -> Session:
+    def get_session(
+        self, label="", resume=False, config=None, dest=None, retry=False, session=None, fork=False, fork_until=None
+    ) -> Session:
         """Get an active session if available, else create a new one.
 
         Returns
@@ -472,8 +474,19 @@ class MlonMcuContext:
         Session:
             An active session
         """
-        if resume and retry:
-            raise ValueError("--resume and --retry are mutually exclusive")
+        forking = fork is not False and fork is not None
+        if sum((bool(resume), bool(retry), forking)) > 1:
+            raise ValueError("--resume, --retry and --fork are mutually exclusive")
+        if fork_until is not None and not forking:
+            raise ValueError("--fork-until requires --fork")
+        if forking:
+            from mlonmcu.session.fork import fork_session
+
+            if session is not None and fork is not True:
+                raise ValueError("Specify a session either after the mode flag or with --session, not both")
+            return fork_session(
+                self, session if session is not None else fork, label=label, config=config, dest=dest, until=fork_until
+            )
         if resume or retry:
             from mlonmcu.session.checkpoint import read
 
@@ -496,6 +509,8 @@ class MlonMcuContext:
             except filelock.Timeout as err:
                 raise RuntimeError("Cannot recover a session while it is running") from err
             try:
+                if (source.dir / "fork_incomplete").exists():
+                    raise RuntimeError("Cannot recover an incomplete fork; fork its original parent again")
                 manifest = source.dir / "session.yml"
                 if not manifest.is_file():
                     raise RuntimeError("Cannot restore stages: this session has no persistent checkpoint manifest")
@@ -550,6 +565,7 @@ class MlonMcuContext:
                 timestamp = source.dir / "timestamp.txt"
                 if timestamp.is_file():
                     session.timestamp = timestamp.read_text()
+                session.parent = saved.get("parent")
                 session.recovering = True
                 session.session_lock = source_lock
                 session.open()
@@ -563,7 +579,7 @@ class MlonMcuContext:
                 raise
 
         if session is not None:
-            raise ValueError("--session requires --resume, --retry or --rerun")
+            raise ValueError("--session requires --resume, --retry, --rerun or --fork")
         if self.current_session is None or not self.current_session.active:
             return self.create_session(label=label, config=config, dest=dest)
         return self.current_session

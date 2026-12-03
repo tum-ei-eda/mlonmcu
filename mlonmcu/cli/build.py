@@ -61,7 +61,7 @@ def get_parser(subparsers, parent=None):
 
 def _handle(args, context, require_target=False):
     handle_load(args, ctx=context)
-    if args.resume or getattr(args, "retry", False):
+    if args.resume or getattr(args, "retry", False) or getattr(args, "fork", False):
         _extend_recovered_runs(args, context)
         return
     backends = extract_backend_names(args, context=context)

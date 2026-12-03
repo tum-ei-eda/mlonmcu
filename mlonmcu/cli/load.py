@@ -61,12 +61,12 @@ def get_parser(subparsers):
 
 
 def _handle(args, context):
-    recovering = args.resume or getattr(args, "retry", False)
+    recovering = args.resume or getattr(args, "retry", False) or getattr(args, "fork", False)
     if not args.models and not args.initializer and not recovering:
         raise ModelLookupError("No model or run initializer was supplied.")
 
     if recovering and (args.models or args.initializer):
-        raise ValueError("--resume/--retry cannot be combined with models or --initializer")
+        raise ValueError("--resume/--retry/--fork cannot be combined with models or --initializer")
 
     if recovering:
         selection_options = ("frontend", "feature", "postprocess")
@@ -95,6 +95,8 @@ def _handle(args, context):
         config=new_config if recovering else config,
         dest=args.dest,
         session=getattr(args, "session", None),
+        fork=getattr(args, "fork", False),
+        fork_until=getattr(args, "fork_until", None),
     )
     if getattr(args, "_rerun_label_base", None) and not args.label:
         session.label = f"{args._rerun_label_base}_rerun_{session.idx}"

@@ -342,3 +342,30 @@ def test_unknown_bios_difference_warns_or_fails_strict(tmp_path, caplog, change)
     platform.config["strict_bios_compatibility"] = True
     with pytest.raises(ValueError, match="BIOS differs beyond"):
         bitstream.check_generated(platform, state)
+
+
+def test_synthesis_only_keeps_bitstream_artifacts_without_software_or_board_access(tmp_path, monkeypatch):
+    platform, target, _ = setup(tmp_path, reuse=False)
+    platform.config["synth_only"] = True
+    platform.compile = Mock(side_effect=AssertionError("must not compile software"))
+    platform.flash = Mock(side_effect=AssertionError("must not program the board"))
+    platform.monitor = Mock(side_effect=AssertionError("must not open the serial monitor"))
+    artifacts, metrics = platform.generate(tmp_path, target)
+    assert artifacts == {"default": []}
+    assert metrics["default"].get_data() == {}
+    gateware = platform.out_dir / "gateware"
+    gateware.mkdir(parents=True)
+    (gateware / "digilent_arty.bit").write_bytes(b"new bitstream")
+    for kind in ("timing", "power", "utilization_place", "utilization_synth", "utilization_hierarchical_place"):
+        (gateware / f"arty_{kind}.rpt").write_text("report")
+    make = Mock(return_value="synthesized")
+    monkeypatch.setattr("mlonmcu.platform.cfu_playground.cfu_playground.utils.make", make)
+    output, artifacts, metrics = platform.run(None, target)
+    assert output == "synthesized"
+    assert make.call_args.args[0] == "bitstream"
+    assert metrics.has("FPGA Bitstream Time [s]")
+    assert metrics.get("FPGA Bitstream Reused") is False
+    assert any(artifact.name == bitstream.MANIFEST for artifact in artifacts)
+    platform.compile.assert_not_called()
+    platform.flash.assert_not_called()
+    platform.monitor.assert_not_called()

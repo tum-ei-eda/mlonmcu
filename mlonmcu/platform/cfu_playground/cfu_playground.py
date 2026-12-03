@@ -42,6 +42,7 @@ from ..platform import CompilePlatform, TargetPlatform
 from .cfu_playground_target import create_cfu_playground_platform_target, get_cfu_playground_platform_targets
 
 from . import bitstream as bitstream_reuse
+from . import seal5
 
 logger = get_logger()
 
@@ -74,8 +75,14 @@ class CFUPlaygroundPlatform(CompilePlatform, TargetPlatform):
     vivado_install_dir = optional("vivado.install_dir", cast=Path)
     verilog_file = cfg(None, cast=Path)
     reuse_bitstream = cfg(False, cast=str2bool)
+    synth_only = cfg(False, cast=str2bool)
     strict_bios_compatibility = cfg(False, cast=str2bool)
     bitstream_file = cfg(None, cast=Path)
+    toolchain = cfg("gcc", cast=str)
+    llvm_install_dir = optional("llvm.install_dir", cast=Path)
+    llvm_arch = cfg("rv32im_zicsr_zifencei_xcfuwca", cast=str)
+    llvm_tune = cfg("generic-rv32", cast=str)
+    llvm_builtins = cfg(True, cast=str2bool)
 
     def __init__(self, features=None, config=None):
         super().__init__(
@@ -514,8 +521,10 @@ class CFUPlaygroundPlatform(CompilePlatform, TargetPlatform):
         out = self.prepare(target, src=src)
         state = bitstream_reuse.resolve(self, target)
         platform = self.pick_platform(target)
+        compiler_common = seal5.prepare(self)
         out += utils.make(
             "software",
+            *([f"COMMON_DIR={compiler_common}"] if compiler_common else []),
             f"OUT_DIR={self.out_dir}",
             f"SOC_BUILD_DIR={self.out_dir}",
             f"PLATFORM={platform}",
@@ -537,6 +546,11 @@ class CFUPlaygroundPlatform(CompilePlatform, TargetPlatform):
 
     def generate(self, src, target, model=None):
         # TODO: implement
+        if self.synth_only:
+            # TODO: generate dummy ELF if required?
+            artifacts = []
+            metrics = Metrics()
+            return {"default": artifacts}, {"default": metrics}
         artifacts = []
         out = self.compile(target, src=src)
         elf_name = "software.elf"
@@ -554,8 +568,13 @@ class CFUPlaygroundPlatform(CompilePlatform, TargetPlatform):
         metrics = self.get_metrics(elf_file)
         stdout_artifact = Artifact(
             "cfu_playground_out.log", content=out, fmt=ArtifactFormat.TEXT  # TODO: split into one file per command
-        )  # TODO: rename to tvmaot_out.log?
+        )  # TODO: MOVE
         artifacts.append(stdout_artifact)
+        compiler_config = self.project_dir / "seal5_common/compiler.json"
+        if self.toolchain == "llvm" and compiler_config.is_file():
+            artifacts.append(
+                Artifact("compiler_config.json", content=compiler_config.read_text(), fmt=ArtifactFormat.TEXT)
+            )
         return {"default": artifacts}, {"default": metrics}
 
     def synth(self, elf, target, timeout=120):
@@ -951,16 +970,20 @@ class CFUPlaygroundPlatform(CompilePlatform, TargetPlatform):
         # Only allow one serial communication at a time
         # with FileLock(Path(tempfile.gettempdir()) / "mlonmcu_serial.lock"):
         synth_output, synth_artifacts, synth_metrics = self.synth(elf, target, timeout=timeout)
-        if self.needs_lock:
-            # TODO: move lockfile!
-            with FileLock(Path(tempfile.gettempdir()) / "mlonmcu_serial.lock"):
+        if self.synth_only:
+            flash_output, flash_artifacts, flash_metrics = "", [], Metrics()
+            monitor_output, monitor_artifacts, monitor_metrics = "", [], Metrics()
+        else:
+            if self.needs_lock:
+                # TODO: move lockfile!
+                with FileLock(Path(tempfile.gettempdir()) / "mlonmcu_serial.lock"):
+                    # flash_output, flash_artifacts, flash_metrics = self.flash(elf, target, timeout=timeout)
+                    flash_output, flash_artifacts, flash_metrics = self.flash(elf, target, timeout=timeout)
+                    monitor_output, monitor_artifacts, monitor_metrics = self.monitor(target, timeout=timeout)
+            else:
                 # flash_output, flash_artifacts, flash_metrics = self.flash(elf, target, timeout=timeout)
                 flash_output, flash_artifacts, flash_metrics = self.flash(elf, target, timeout=timeout)
                 monitor_output, monitor_artifacts, monitor_metrics = self.monitor(target, timeout=timeout)
-        else:
-            # flash_output, flash_artifacts, flash_metrics = self.flash(elf, target, timeout=timeout)
-            flash_output, flash_artifacts, flash_metrics = self.flash(elf, target, timeout=timeout)
-            monitor_output, monitor_artifacts, monitor_metrics = self.monitor(target, timeout=timeout)
         output = synth_output + flash_output + monitor_output
         metrics = Metrics()
         metrics.merge(synth_metrics, flash_metrics, monitor_metrics)

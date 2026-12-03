@@ -126,3 +126,39 @@ def test_write_after_write_exception_enabled(monkeypatch, fake_environment_direc
         writelock2.acquire()
 
     writelock1.release()
+
+
+@pytest.mark.parametrize("owner_class", ["ReadFileLock", "WriteFileLock"])
+def test_crashed_owner_is_reclaimed(tmp_path, owner_class):
+    import subprocess
+    import sys
+
+    path = tmp_path / ".lock"
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import os, sys; from mlonmcu.context.read_write_filelock import "
+            + owner_class
+            + "; lock = "
+            + owner_class
+            + "(sys.argv[1]); lock.acquire(); os._exit(0)",
+            str(path),
+        ],
+        check=True,
+    )
+    lock = WriteFileLock(path)
+    assert not lock.is_locked
+    assert lock.acquire()
+    lock.release()
+
+
+@pytest.mark.parametrize("owner", [{"type": "read"}, {"type": "read", "pid": 99999999, "host": "other-host"}])
+def test_legacy_and_foreign_owners_are_preserved(tmp_path, owner):
+    import yaml
+
+    lock = WriteFileLock(tmp_path / ".lock")
+    lock.trackfilepath.write_text(yaml.safe_dump({"existing": owner}))
+    assert lock.is_locked
+    assert not lock.acquire(raise_exception=False)
+    assert yaml.safe_load(lock.trackfilepath.read_text()) == {"existing": owner}

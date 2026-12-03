@@ -27,6 +27,7 @@ from enum import Enum
 from pathlib import Path
 
 import filelock
+import yaml
 
 from mlonmcu.session.run import Run, RunInitializer, RunResult
 from mlonmcu.logging import get_logger
@@ -89,6 +90,8 @@ class Session(Configurable):
         return None if self.dir is None else (self.dir / "runs")
 
     def __enter__(self):
+        if self.active:
+            return self
         if self.archived:
             logger.warning("Opening an already archived session is not recommended")
         else:
@@ -163,8 +166,14 @@ class Session(Configurable):
         merged.add(reports)
         return merged
 
-    def enumerate_runs(self):
+    def enumerate_runs(self, initialize=True):
         """Update run indices."""
+        if getattr(self, "recovering", False):
+            for run in self.runs:
+                if initialize and isinstance(run, Run):
+                    run.init_directory(parent=self.runs_dir)
+            self.next_run_idx = max(run.idx for run in self.runs) + 1
+            return
         # Find start index
         max_idx = -1
         for run in self.runs:
@@ -180,7 +189,8 @@ class Session(Configurable):
             elif not run.archived:
                 run.idx = run_idx
                 # run.init_directory(session=self)
-                run.init_directory(parent=self.runs_dir)
+                if initialize:
+                    run.init_directory(parent=self.runs_dir)
                 run_idx += 1
                 last_run_idx = run.idx
         self.next_run_idx = run_idx
@@ -218,7 +228,21 @@ class Session(Configurable):
         assert self.active, "Session needs to be opened first"
 
         assert len(self.runs) > 0, "List of runs is empty"
+        self.enumerate_runs(initialize=False)
+        if not getattr(self, "recovering", False):
+            self._save_manifest(until, "running")
+        if not self.needs_initializer:
+            self.runs = [run.realize(context=context) if isinstance(run, RunInitializer) else run for run in self.runs]
         self.enumerate_runs()
+        if getattr(self, "recovering", False):
+            self._save_manifest(until, "running")
+        from .checkpoint import write
+
+        for run in self.runs:
+            if isinstance(run, Run):
+                run.checkpoint_enabled = True
+                if not (run.dir / "checkpoint.json").exists():
+                    write(run, "ready")
         self.report = None
         assert num_workers > 0, "num_workers can not be < 1"
         remote_config = None
@@ -244,8 +268,10 @@ class Session(Configurable):
         )
         if noop:
             logger.info(self.prefix + "Skipping processing of runs")
-            scheduler.initialize(context=context)
-            return 0
+            if self.needs_initializer:
+                scheduler.initialize(context=context)
+            self._save_manifest(until, "stopped")
+            return True
 
         self.runs, self.results = scheduler.process(export=export, context=context)
         report = self.get_reports(results=self.results)
@@ -270,7 +296,43 @@ class Session(Configurable):
         if print_report:
             logger.info("Report:\n%s", str(report.df))
 
-        return scheduler.num_failures == 0
+        success = (
+            scheduler.num_failures == 0
+            and not any(res is not None and res.failing for res in self.results)
+            and not any(getattr(run, "_retry_pending", False) for run in self.runs)
+        )
+        self._save_manifest(until, "stopped" if success else "failed")
+        return success
+
+    def _save_manifest(self, until, status):
+        """Atomically record the plan and invocation outcome, including unstarted runs."""
+        runs = []
+        for run in self.runs:
+            initializer = run if isinstance(run, RunInitializer) else run.initializer()
+            runs.append(initializer._serialize()["runs"][0])
+        manifest = {
+            "version": 1,
+            "status": status,
+            "until": getattr(until, "name", str(until)),
+            "config": self.config,
+            "runs": runs,
+            "retry_pending": [run.idx for run in self.runs if getattr(run, "_retry_pending", False)],
+        }
+
+        # YAML initializers use string paths; checkpoint.json preserves typed state.
+        def plain(value):
+            if isinstance(value, Path):
+                return str(value)
+            if isinstance(value, dict):
+                return {key: plain(item) for key, item in value.items()}
+            if isinstance(value, (list, tuple, set)):
+                return [plain(item) for item in value]
+            return value
+
+        temporary = self.dir / "session.yml.tmp"
+        with temporary.open("w", encoding="utf-8") as handle:
+            yaml.safe_dump(plain(manifest), handle)
+        temporary.replace(self.dir / "session.yml")
 
     def discard(self):
         """Discard a run and remove its directory."""
@@ -307,7 +369,6 @@ class Session(Configurable):
 
     def open(self):
         """Open this session."""
-        self.status = SessionStatus.OPEN
         self.opened_at = datetime.now()
         if self.dir is None:
             assert not self.archived
@@ -316,18 +377,16 @@ class Session(Configurable):
         else:
             if not self.dir.is_dir():
                 self.dir.mkdir(parents=True)
-        # TODO: move to session.yml (label, timestamp,...)
-        label_file = self.dir / "label.txt"
-        with open(label_file, "w") as f:
-            f.write(self.label)
-        timestamp_file = self.dir / "timestamp.txt"
-        with open(timestamp_file, "w") as f:
-            f.write(self.timestamp)
-        self.session_lock = filelock.FileLock(os.path.join(self.dir, ".lock"))
+        if self.session_lock is None:
+            self.session_lock = filelock.FileLock(os.path.join(self.dir, ".lock"))
         try:
-            self.session_lock.acquire(timeout=10)
+            if not self.session_lock.is_locked:
+                self.session_lock.acquire(timeout=10)
         except filelock.Timeout as err:
-            raise RuntimeError("Lock on session could not be aquired.") from err
+            raise RuntimeError("Lock on session could not be acquired.") from err
+        self.status = SessionStatus.OPEN
+        (self.dir / "label.txt").write_text(self.label, encoding="utf-8")
+        (self.dir / "timestamp.txt").write_text(self.timestamp, encoding="utf-8")
         if not os.path.exists(self.runs_dir):
             os.mkdir(self.runs_dir)
 

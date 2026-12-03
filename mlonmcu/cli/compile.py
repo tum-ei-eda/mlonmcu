@@ -23,7 +23,7 @@ from mlonmcu.cli.build import (
     handle as handle_build,
     add_build_options,
 )
-from mlonmcu.context.context import MlonMcuContext
+from mlonmcu.cli.common import flow_context
 from mlonmcu.session.run import RunStage, RunInitializer
 from mlonmcu.platform.lookup import get_platforms_targets
 from .helper.parse import extract_target_names, extract_platform_names, extract_config_and_feature_names
@@ -44,6 +44,8 @@ def get_parser(subparsers):
 
 def _handle(args, context):
     handle_build(args, ctx=context)
+    if args.resume or getattr(args, "retry", False):
+        return
     targets = extract_target_names(args, context=context)  # This will eventually be ignored below
     platforms = extract_platform_names(args, context=context)
 
@@ -51,7 +53,7 @@ def _handle(args, context):
     platform_targets = get_platforms_targets(context, config=new_config)  # This will slow?
 
     assert len(context.sessions) > 0  # TODO: automatically request session if no active one is available
-    session = context.sessions[-1]
+    session = context.current_session
     new_runs = []
     for run in session.runs:
         if isinstance(run, RunInitializer) and run.frozen:
@@ -85,6 +87,6 @@ def handle(args, ctx=None):
     if ctx:
         _handle(args, ctx)
     else:
-        with MlonMcuContext(path=args.home, deps_lock="read") as context:
+        with flow_context(args) as context:
             _handle(args, context)
             kickoff_runs(args, RunStage.COMPILE, context)

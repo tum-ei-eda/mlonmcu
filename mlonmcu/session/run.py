@@ -120,6 +120,8 @@ class RunInitializer:
         postprocess_names=None,
         comment=None,
         pipeline=None,
+        checkpoint=None,
+        skip_processing=False,
         # from_stage=None,
         # frozen=False,
     ):
@@ -136,6 +138,8 @@ class RunInitializer:
         self.feature_names = feature_names
         self.pipeline = Pipeline(pipeline)
         self.frozen = False
+        self.checkpoint = checkpoint
+        self.skip_processing = skip_processing
 
     def _serialize(self):
         return {
@@ -184,9 +188,16 @@ class RunInitializer:
             # Also load overrides of known names in spawned workers. Forked
             # workers retain their inherited registrations without reloading.
             MlonMcuContext.load_extensions(context, skip_loaded=True)
+        effective_config = self.config
+        if self.checkpoint:
+            from .checkpoint import read
+
+            # Failed implementations may have changed live configuration after
+            # the last commit. Reconstruct components from committed values.
+            effective_config = read(self.checkpoint)["config"]
         run = Run(
             idx=self.idx,
-            config=self.config,
+            config=effective_config,
             pipeline=self.pipeline.serialize(),
         )
         if self.comment:
@@ -205,6 +216,18 @@ class RunInitializer:
             run.add_target_by_name(self.target_name, context=context)
         if self.postprocess_names:
             run.add_postprocesses_by_name(self.postprocess_names, context=context)
+        run._skip_processing = self.skip_processing
+        run._retry_pending = getattr(self, "_retry_pending", False)
+        if self.checkpoint:
+            from .checkpoint import restore
+
+            run.init_directory(parent=Path(self.checkpoint).parent.parent)
+            restore(run, self.checkpoint)
+            run.checkpoint_enabled = True
+            if not self.skip_processing:
+                run.failing = False
+                run.reason = None
+                run.failed_stage = None
         return run
 
     def has_target(self):
@@ -956,13 +979,21 @@ class Run(Configurable):
             self.reason = None
             self.failed_stage = None
             try:
+                from .checkpoint import write
+
                 self.invalidate_from(stage)
-                return self._execute_stage(stage)
+                write(self, "running")
+                result = self._execute_stage(stage)
+                write(self, "complete")
+                return result
             except Exception as exc:
                 self.invalidate_from(stage)
                 self.failing = True
                 self.reason = exc
                 self.failed_stage = stage.name
+                from .checkpoint import write
+
+                write(self, "failed")
                 raise
             finally:
                 self.unlock()
@@ -1080,10 +1111,25 @@ class Run(Configurable):
                 self._flash_parent = None
 
     def process(self, until=RunStage.RUN, start=None, skip=None, export=False):
+        if getattr(self, "_skip_processing", False):
+            return self.get_report()
         if self.config_tracker:
             self.config_tracker.check()
         """Execute an inclusive pipeline prefix through the common stage engine."""
         with self.resource_scope():
+            post = self.postprocess_stage
+            if (
+                post is not None
+                and self.completed.get(post)
+                and any(
+                    stage != post
+                    and not self.completed.get(stage)
+                    and self.has_stage(stage)
+                    and stage not in {stage_key(value) for value in (skip or [])}
+                    for stage in self.pipeline.through(until)
+                )
+            ):
+                self.invalidate_from(post)
             return self._process_pipeline(until, start, skip, export)
 
     def _process_pipeline(self, until, start, skip, export):
@@ -1104,7 +1150,7 @@ class Run(Configurable):
         elif start != RunStage.NOP:
             stages = stages[stages.index(start) :] if start in stages else []
         for stage in stages:
-            if not self.has_stage(stage) or stage in skip:
+            if self.completed.get(stage) or not self.has_stage(stage) or stage in skip:
                 continue
             self.failing = False
             self.failed_stage = None
@@ -1163,9 +1209,11 @@ class Run(Configurable):
         return ret[0] if len(ret) == 1 else ret
 
     def get_reason_text(self):
+        if isinstance(self.reason, str) and getattr(self, "_restored_reason_text", None):
+            return self._restored_reason_text
         ret = str(type(self.reason).__name__) if self.reason else None
         if self.failed_stage:
-            ret += " @ " + str(self.failed_stage)
+            ret = (ret or "Error") + " @ " + str(self.failed_stage)
         return ret
 
     def get_all_configs(self, omit_paths=False, omit_defaults=False, omit_globals=False):
@@ -1442,7 +1490,6 @@ class ArchivedRun(Run):
 
     def __init__(self, **kwargs):
         super().__init__(
-            self,
             archived=True,
             **kwargs,
         )
@@ -1465,7 +1512,7 @@ class ArchivedRun(Run):
             ret = ArchivedRun()
             ret.dir = path
             return ret
-        return ArchivedRun.from_file(run_yaml, allow_missing=allow_missing)
+        return ArchivedRun.from_file(run_yaml)
 
     @staticmethod
     def restore(self):

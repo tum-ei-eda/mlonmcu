@@ -205,10 +205,31 @@ def add_flow_options(parser):
         action="store_true",
         help="Skip processing of runs, just initialize (default: %(default)s)",
     )
-    flow_parser.add_argument(
+    recovery = flow_parser.add_mutually_exclusive_group()
+    recovery.add_argument(
         "--resume",
-        action="store_true",
-        help="Try to resume the latest session (default: %(default)s)",
+        nargs="?",
+        const=True,
+        default=False,
+        metavar="SESSION",
+        help="Continue stopped runs in the selected session (default: latest), restoring completed stages",
+    )
+    recovery.add_argument(
+        "--retry",
+        nargs="?",
+        const=True,
+        default=False,
+        metavar="SESSION",
+        help=(
+            "Continue failed/interrupted runs in the selected session (default: latest) "
+            "from their first incomplete stage"
+        ),
+    )
+    flow_parser.add_argument(
+        "--session",
+        metavar="ID_OR_LABEL",
+        default=None,
+        help="Source session ID or unique label for --resume or --retry",
     )
     flow_parser.add_argument(  # TODO: move to compile.py?
         "-l",
@@ -272,9 +293,17 @@ def add_model_options(parser):
     )
 
 
+def flow_context(args):
+    """Preserve source sessions during recovery."""
+    from mlonmcu.context.context import MlonMcuContext
+
+    preserve = any(getattr(args, name, False) for name in ("resume", "retry"))
+    return MlonMcuContext(path=args.home, deps_lock="read", preserve_sessions=preserve)
+
+
 def kickoff_runs(args, until, context):
     assert len(context.sessions) > 0
-    session = context.sessions[-1]
+    session = getattr(context, "current_session", context.sessions[-1])
     # session.label = args.label
     config, config_gen = extract_config(args)
     # TODO: move into context/session

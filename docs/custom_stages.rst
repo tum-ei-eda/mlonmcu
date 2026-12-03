@@ -53,8 +53,9 @@ In Python::
     run = session.create_run(pipeline={"stages": [...]})
     session.process_runs(until="quantize", context=context)
 
-An initializer describes a new run. Reloading it does not restore completed
-stage state from disk. Within a live run, execution resumes at the first
+An initializer describes a new run. Reloading it creates a fresh run; use
+``--resume`` to restore completed stages in an existing session, or ``--retry``
+for failed/interrupted runs (see :doc:`usage`). Both continue from the first
 incomplete stage. An explicit ``run.process(start="quantize", until="done")``
 invalidates the selected stage and all following stage results before rerunning.
 
@@ -255,3 +256,30 @@ and then monitors it. A later invocation of ``RUN`` uses the usual programming
 behavior because the board state may have changed. Use separate runs for
 multiple firmware variants. Stage completion is execution state, not a
 persistent cache of device state.
+
+Persistent stage state
+----------------------
+
+The session checkpoints completed stages, artifacts, lineage, timing, reports,
+component configuration and platform definitions. Optional artifacts are also
+exported so they remain available to subsequent invocations. Keep stage outputs
+and their files immutable once committed. Save other state required downstream
+with the stage hooks::
+
+    class Synthesis(Stage):
+        def checkpoint_state(self, run):
+            return {"device_layout": run.device_layout}
+
+        def restore_state(self, run, state):
+            run.device_layout = state["device_layout"]
+
+Hooks run for completed instances in pipeline order. State supports dictionaries
+with string keys, lists, tuples, sets, strings, numbers, booleans, ``None``,
+``Path``, bytes and NumPy arrays/scalars. Stages using the hooks should store
+per-instance state under their own stage ID when an implementation appears more
+than once. Keep large payloads in artifacts. Live handles and arbitrary Python
+objects must be reconstructed explicitly rather than serialized. Recovery loads
+the registered implementation but never calls ``execute`` for a completed stage.
+The session lock spans restoration and execution. A committed ``flash`` stage
+does not assert that a device still holds that image; the default run adapter
+uses its normal programming behavior after process restart.

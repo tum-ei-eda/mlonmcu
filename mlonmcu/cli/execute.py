@@ -21,7 +21,7 @@
 from mlonmcu.cli.common import kickoff_runs
 from mlonmcu.cli.compile import handle as handle_compile
 from mlonmcu.cli.run import add_run_options
-from mlonmcu.context.context import MlonMcuContext
+from mlonmcu.cli.common import flow_context
 from mlonmcu.session.stage import stage_key
 
 
@@ -34,11 +34,11 @@ def get_parser(subparsers):
 
 
 def handle(args):
-    with MlonMcuContext(path=args.home, deps_lock="read") as context:
+    with flow_context(args) as context:
         handle_compile(args, context)
         from mlonmcu.session.run import RunInitializer
 
-        session = context.sessions[-1]
+        session = context.current_session
         if not session.needs_initializer:
             session.runs = [
                 run.realize(context=context) if isinstance(run, RunInitializer) else run for run in session.runs

@@ -29,7 +29,7 @@ from mlonmcu.cli.common import (
 )
 
 from .helper.parse import extract_config_and_feature_names, extract_frontend_names, extract_postprocess_names
-from mlonmcu.context.context import MlonMcuContext
+from mlonmcu.cli.common import flow_context
 from mlonmcu.models import get_frontends
 from mlonmcu.models.lookup import apply_modelgroups
 from mlonmcu.session.run import ModelLookupError, RunStage, RunInitializer
@@ -61,8 +61,21 @@ def get_parser(subparsers):
 
 
 def _handle(args, context):
-    if not args.models and not args.initializer:
+    recovering = args.resume or getattr(args, "retry", False)
+    if not args.models and not args.initializer and not recovering:
         raise ModelLookupError("No model or run initializer was supplied.")
+
+    if recovering and (args.models or args.initializer):
+        raise ValueError("--resume/--retry cannot be combined with models or --initializer")
+
+    if recovering:
+        selection_options = ("frontend", "feature", "postprocess")
+        if any(getattr(args, name, None) for name in selection_options) or any(
+            value for name, value in vars(args).items() if name.startswith(("config_gen", "feature_gen"))
+        ):
+            raise ValueError(
+                "Recovery reuses saved component selections; only scheduling/session overrides are supported"
+            )
 
     config = dict(context.environment.vars)
     new_config, features, gen_config, gen_features = extract_config_and_feature_names(args, context=context)
@@ -75,12 +88,21 @@ def _handle(args, context):
             config.update(initializer.config or {})
     # Explicit command-line configuration takes precedence over saved values.
     config.update(new_config)
-    session = context.get_session(label=args.label, resume=args.resume, config=config, dest=args.dest)
+    session = context.get_session(
+        label=args.label,
+        resume=args.resume,
+        retry=getattr(args, "retry", False),
+        config=new_config if recovering else config,
+        dest=args.dest,
+        session=getattr(args, "session", None),
+    )
+    if recovering:
+        return
     for initializer in initializers:
         session.add_run(initializer, ignore_idx=True)
     frontends = extract_frontend_names(args, context=context)
     postprocesses = extract_postprocess_names(args, context=context)
-    models = apply_modelgroups(args.models, context=context)
+    models = apply_modelgroups(args.models, context=context) if args.models else []
     for model in models:
         if model == "_":
             continue
@@ -99,6 +121,6 @@ def handle(args, ctx=None):
     if ctx:
         _handle(args, ctx)
     else:
-        with MlonMcuContext(path=args.home, deps_lock="read") as context:
+        with flow_context(args) as context:
             _handle(args, context)
             kickoff_runs(args, RunStage.LOAD, context)

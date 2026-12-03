@@ -261,6 +261,7 @@ def _finish_postprocess(run, skip, export):
     stage = run.postprocess_stage
     if (
         not run.failing
+        and not getattr(run, "_skip_processing", False)
         and stage is not None
         and run.has_stage(stage)
         and stage not in {stage_key(value) for value in (skip or [])}
@@ -296,13 +297,18 @@ def _process_pickable(run_initializers, until, skip, export, context, runs_dir, 
     for run_initializer in run_initializers:
         run = run_initializer.realize(context=context)
         run.init_directory(parent=runs_dir)
+        run.checkpoint_enabled = True
+        from .checkpoint import write
+
+        if not (run.dir / "checkpoint.json").exists():
+            write(run, "ready")
         run_initializer.save(run.dir / "initializer.yml")
         used_stages = _used_stages([run], until)
         assert skip is None
-        skip = [stage for stage in run.pipeline.stages if stage not in used_stages]
-        run.process(until=until, skip=skip, export=export)
-        if _needs_postprocess(run, until, skip):
-            _finish_postprocess(run, skip, export)
+        run_skip = [stage for stage in run.pipeline.stages if stage not in used_stages]
+        run.process(until=until, skip=run_skip, export=export)
+        if _needs_postprocess(run, until, run_skip):
+            _finish_postprocess(run, run_skip, export)
         ret = run.result()
         rets.append(ret)
         save = True
@@ -553,7 +559,9 @@ class SessionScheduler:
         session=None,  # TODO: typing
     ):
         self.runs = runs
-        self.results = [None] * len(runs)
+        self.results = [
+            run.result() if isinstance(run, Run) and getattr(run, "_skip_processing", False) else None for run in runs
+        ]
         self.until = stage_key(until)
         self.per_stage = per_stage
         self.progress = progress
@@ -571,7 +579,7 @@ class SessionScheduler:
         self.use_init_stage = use_init_stage
         self._futures = []
         # TODO: contextmanager?
-        self.num_failures = 0
+        self.num_failures = sum(res is not None and res.failing for res in self.results) if per_stage else 0
         self.stage_failures = {}
         # worker_run_idx = []
         # self._future_run_idx = {}
@@ -733,11 +741,19 @@ class SessionScheduler:
             assert isinstance(run_initializer, RunInitializer)
             run = run_initializer.realize(context=context)
             run.init_directory(parent=self.runs_dir)
+            run.checkpoint_enabled = True
+            from .checkpoint import write
+
+            if not (run.dir / "checkpoint.json").exists():
+                write(run, "ready")
             run_initializer.save(run.dir / "initializer.yml")
             runs.append(run)
             if self.progress:
                 update_progress(pbar)
         self.runs = runs
+        self.results = [run.result() if getattr(run, "_skip_processing", False) else None for run in runs]
+        if self.per_stage:
+            self.num_failures = sum(res is not None and res.failing for res in self.results)
         if self.used_stages is None:
             assert self.skipped_stages is None
             self.used_stages = _used_stages(self.runs, self.until, merge_order=self.per_stage)
@@ -792,6 +808,7 @@ class SessionScheduler:
                             run
                             for run in runs
                             if not run.failing
+                            and not getattr(run, "_skip_processing", False)
                             and (stage in run.pipeline.through(self.until) or stage == run.postprocess_stage)
                         ]
                         if not runs_:

@@ -84,6 +84,13 @@ class Stage:
         if not self.available(context.run):
             raise ValueError(f"Stage {context.key.name} requires unavailable component capabilities")
 
+    def checkpoint_state(self, run):
+        """Return extra data needed by later stages, beyond artifacts and component config."""
+        return None
+
+    def restore_state(self, run, state):
+        """Restore data returned by checkpoint_state without executing this stage."""
+
     def execute(self, context):
         raise NotImplementedError
 

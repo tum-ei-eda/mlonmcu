@@ -102,6 +102,10 @@ def handle(args):
     ):
         handle_list_components(args)
     else:
+        if getattr(args, "session", None) is not None and not any(
+            getattr(args, name, False) for name in ("resume", "retry")
+        ):
+            raise ValueError("--session requires --resume or --retry")
         if hasattr(args, "flow_func"):
             args.flow_func(args)
         else:

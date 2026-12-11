@@ -267,7 +267,7 @@ def _finish_postprocess(run, skip, export):
         and stage not in {stage_key(value) for value in (skip or [])}
         and not run.completed.get(stage, False)
     ):
-        run.process(until=stage, start=stage, skip=skip, export=export)
+        run.process(until=stage, start=stage, skip=skip, export=export, check_config=False)
 
 
 def _process_default(runs, until, skip, export, context, runs_dir, save, cleanup, needs_post):
@@ -276,7 +276,7 @@ def _process_default(runs, until, skip, export, context, runs_dir, save, cleanup
     rets = []
     for run in runs:
         run_skip = [stage for stage in (skip or []) if stage_key(stage) in run.pipeline.specs]
-        run.process(until=until, skip=run_skip, export=export)
+        run.process(until=until, skip=run_skip, export=export, check_config=False)
         if needs_post:
             _finish_postprocess(run, run_skip, export)
         ret = run.result()
@@ -306,7 +306,7 @@ def _process_pickable(run_initializers, until, skip, export, context, runs_dir, 
         used_stages = _used_stages([run], until)
         assert skip is None
         run_skip = [stage for stage in run.pipeline.stages if stage not in used_stages]
-        run.process(until=until, skip=run_skip, export=export)
+        run.process(until=until, skip=run_skip, export=export, check_config=False)
         if _needs_postprocess(run, until, run_skip):
             _finish_postprocess(run, run_skip, export)
         ret = run.result()

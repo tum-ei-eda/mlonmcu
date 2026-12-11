@@ -296,6 +296,7 @@ class RunResult:
         self.failing = run.failing
         self.failed_stage = run.failed_stage
         self.reason = run.reason
+        self.config_tracker = run.config_tracker
         # self.report = run.get_report(session=session)
         self.report = run.get_report()
         # self.artifacts_per_stage = {}
@@ -1118,12 +1119,12 @@ class Run(Configurable):
                 self._flashed_program = None
                 self._flash_parent = None
 
-    def process(self, until=RunStage.RUN, start=None, skip=None, export=False):
+    def process(self, until=RunStage.RUN, start=None, skip=None, export=False, *, check_config=True):
+        """Execute an inclusive pipeline prefix through the common stage engine."""
         if getattr(self, "_skip_processing", False):
             return self.get_report()
-        if self.config_tracker:
+        if check_config and self.config_tracker:
             self.config_tracker.check()
-        """Execute an inclusive pipeline prefix through the common stage engine."""
         with self.resource_scope():
             post = self.postprocess_stage
             if (

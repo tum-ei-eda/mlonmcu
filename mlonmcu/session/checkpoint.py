@@ -148,10 +148,16 @@ def write(run, status):
                     blob = run.dir / "checkpoint_artifacts" / digest / Path(artifact.name).name
                     if not blob.is_file():
                         blob.parent.mkdir(parents=True, exist_ok=True)
-                        temporary_blob = blob.with_name(blob.name + ".tmp")
-                        temporary_blob.write_bytes(payload)
-                        temporary_blob.chmod(Path(artifact.path).stat().st_mode & 0o777)
-                        temporary_blob.replace(blob)
+                        exported = run.stage_directory(stage, variant) / artifact.name
+                        # A later stage can already have replaced this filename.
+                        # Only share an inode when it holds this exact version.
+                        if exported.is_file() and not exported.is_symlink() and exported.read_bytes() == payload:
+                            blob.hardlink_to(exported)
+                        else:
+                            temporary_blob = blob.with_name(blob.name + ".tmp")
+                            temporary_blob.write_bytes(payload)
+                            temporary_blob.chmod(Path(artifact.path).stat().st_mode & 0o777)
+                            temporary_blob.replace(blob)
                     item["path"] = str(blob.resolve())
                     item["sha256"] = digest
                 else:

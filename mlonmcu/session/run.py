@@ -932,6 +932,14 @@ class Run(Configurable):
                         extract = artifact.fmt in [ArtifactFormat.MLF, ArtifactFormat.ARCHIVE]
                         # extract = artifact.fmt == ArtifactFormat.MLF
                         # and not isinstance(self.platform, MicroTvmPlatform)
+                        # A fork already has an independent copy of the saved
+                        # payload in its own run directory.
+                        if getattr(artifact, "_checkpoint_restored", False) and artifact.fmt != ArtifactFormat.PATH:
+                            saved = Path(artifact.path)
+                            exported = dest / artifact.name
+                            store = self.dir.resolve() / "checkpoint_artifacts"
+                            if saved.is_relative_to(store) and not exported.exists():
+                                exported.hardlink_to(saved)
                         artifact.export(dest)
                         # Keep the tar as well as the extracted files
                         if extract:

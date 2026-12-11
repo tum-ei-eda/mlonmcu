@@ -32,6 +32,7 @@ from .postprocesses import (
     CompareRowsPostprocess,
     AnalyseDumpPostprocess,
     AnalyseCoreVCountsPostprocess,
+    AggregateCoreVCountsPostprocess,
     ValidateOutputsPostprocess,
     ValidateLabelsPostprocess,
     ExportOutputsPostprocess,
@@ -82,6 +83,7 @@ register_postprocess("analyse_instructions", AnalyseInstructionsPostprocess)
 register_postprocess("compare_rows", CompareRowsPostprocess)
 register_postprocess("analyse_dump", AnalyseDumpPostprocess)
 register_postprocess("analyse_corev_counts", AnalyseCoreVCountsPostprocess)
+register_postprocess("aggregate_corev_counts", AggregateCoreVCountsPostprocess)
 register_postprocess("validate_outputs", ValidateOutputsPostprocess)
 register_postprocess("validate_labels", ValidateLabelsPostprocess)
 register_postprocess("export_outputs", ExportOutputsPostprocess)

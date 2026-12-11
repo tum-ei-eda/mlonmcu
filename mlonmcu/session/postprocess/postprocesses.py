@@ -20,10 +20,12 @@
 
 import re
 import ast
+import csv
+import json
 import tempfile
 from pathlib import Path
 from io import StringIO
-from collections import defaultdict
+from collections import Counter, defaultdict
 
 import numpy as np
 import pandas as pd
@@ -939,6 +941,85 @@ class AnalyseCoreVCountsPostprocess(RunPostprocess):
             report.post_df = post_df
         assert self.to_file or self.to_df, "Either to_file or to_df have to be true"
         return ret_artifacts
+
+
+class AggregateCoreVCountsPostprocess(SessionPostprocess):
+    """Sum static CORE-V instruction and extension-set counts across compiled runs."""
+
+    to_df = cfg(False, cast=str2bool)
+    to_file = cfg(True, cast=str2bool)
+
+    def __init__(self, features=None, config=None):
+        super().__init__("aggregate_corev_counts", features=features, config=config)
+
+    def post_session(self, report, artifacts):
+        if not (self.to_df or self.to_file):
+            raise ValueError("aggregate_corev_counts requires to_df or to_file")
+        labels = lookup_artifacts(artifacts, flags=("label",), first_only=True)
+        if not labels:
+            raise ValueError("aggregate_corev_counts requires the session directory")
+        runs_dir = Path(labels[0].path).parent / "runs"
+        counts = Counter()
+        for run_id in report.pre_df["Run"].unique():
+            run_dir = runs_dir / str(run_id)
+            # Only inspect stage export locations. Checkpoints may contain
+            # additional links or historical copies of the same CSV.
+            roots = [run_dir, *run_dir.glob("stages/*")]
+            dirs = [directory for root in roots for directory in (root, *root.glob("sub/*"))]
+            inputs = [directory / "cv_counts.csv" for directory in dirs if (directory / "cv_counts.csv").is_file()]
+            if not inputs:
+                raise ValueError(f"No CORE-V counts for run {run_id}. Run analyse_dump and analyse_corev_counts first.")
+            for path in inputs:
+                with path.open(newline="", encoding="utf-8") as handle:
+                    reader = csv.DictReader(handle)
+                    if not {"Instruction", "Count"}.issubset(reader.fieldnames or []):
+                        raise ValueError(f"Expected Instruction and Count columns in {path}")
+                    for row in reader:
+                        counts[row["Instruction"]] += int(row["Count"])
+
+        ordered = dict(sorted(counts.items(), key=lambda item: (-item[1], item[0])))
+        total = sum(counts.values())
+        set_counts = Counter()
+        emitted = defaultdict(set)
+        for mnemonic, count in ordered.items():
+            canonical = corev.ALIASES.get(mnemonic.lower(), mnemonic.lower())
+            ext = corev.INSTRUCTION_SET.get(canonical, "Unknown")
+            set_counts[ext] += count
+            if count > 0:
+                emitted[ext].add(canonical)
+
+        available = {ext: len(names) for ext, names in corev.EXTENSIONS.items()}
+        used = {ext: len(emitted[ext]) for ext in available}
+        used["XCVTotal"] = sum(used.values())
+        available["XCVTotal"] = sum(available.values())
+        if "Unknown" in set_counts:
+            used["Unknown"] = len(emitted["Unknown"])
+            available["Unknown"] = None
+
+        extensions = sorted(corev.EXTENSIONS.keys() | set_counts.keys(), key=lambda ext: (-set_counts[ext], ext))
+        rows = []
+        coverage = {}
+        for ext in [*extensions, "XCVTotal"]:
+            count = total if ext == "XCVTotal" else set_counts[ext]
+            coverage[ext] = {
+                "UniqueEmitted": used[ext],
+                "Available": available[ext],
+                "Coverage": used[ext] / available[ext] if available[ext] else None,
+            }
+            rows.append({"Set": ext, "Count": count, "ShareOfCoreV": count / total if total else 0.0, **coverage[ext]})
+
+        if self.to_df:
+            report.post_df["GlobalXCVCounts"] = json.dumps(ordered)
+            report.post_df["GlobalXCVExtCounts"] = json.dumps(dict(set_counts))
+            report.post_df["GlobalXCVExtCoverage"] = json.dumps(coverage)
+        outputs = []
+        if self.to_file:
+            instructions = pd.DataFrame(ordered.items(), columns=["Instruction", "Count"])
+            instructions["ShareOfCoreV"] = instructions["Count"] / total if total else 0.0
+            sets = pd.DataFrame(rows).astype({"Available": "Int64"})
+            for name, table in (("global_cv_counts.csv", instructions), ("global_cv_ext_counts.csv", sets)):
+                outputs.append(Artifact(name, content=table.to_csv(index=False), fmt=ArtifactFormat.TEXT))
+        return outputs
 
 
 class ValidateOutputsPostprocess(RunPostprocess):

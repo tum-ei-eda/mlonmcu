@@ -230,7 +230,6 @@ def execute(
     out : str
         The command line output of the command
     """
-    # TODO: catch keyboardinterrupt
     logger.debug("- Executing: %s", str(args))
     if "cwd" in kwargs:
         logger.debug("- CWD: %s", str(kwargs["cwd"]))
@@ -271,6 +270,8 @@ def execute(
                 exit_code = None
                 while exit_code is None:
                     exit_code = process.poll()
+                if exit_code == -signal.SIGINT:
+                    raise KeyboardInterrupt
                 if handle_exit is not None:
                     out_str_ = out_str
                     if encoding is None:
@@ -281,13 +282,11 @@ def execute(
                 )
             except KeyboardInterrupt:
                 logger.debug("Interrupted subprocess. Sending SIGINT signal...")
-                pid = process.pid
-                os.kill(pid, signal.SIGINT)
+                process.send_signal(signal.SIGINT)
+                raise
     else:
+        p = subprocess.Popen(args, **kwargs, stdout=subprocess.PIPE, stdin=subprocess.PIPE, stderr=subprocess.STDOUT)
         try:
-            p = subprocess.Popen(
-                [i for i in args], **kwargs, stdout=subprocess.PIPE, stdin=subprocess.PIPE, stderr=subprocess.STDOUT
-            )
             if stdin_data:
                 out_str = p.communicate(input=stdin_data)[0]
             else:
@@ -296,7 +295,8 @@ def execute(
                 out_str = out_str.decode(encoding, errors="replace")
                 out_str = prefix + out_str
             exit_code = p.poll()
-            # print_func(out_str)
+            if exit_code == -signal.SIGINT:
+                raise KeyboardInterrupt
             if handle_exit is not None:
                 out_str_ = out_str
                 if encoding is None:
@@ -309,8 +309,10 @@ def execute(
             )
         except KeyboardInterrupt:
             logger.debug("Interrupted subprocess. Sending SIGINT signal...")
-            pid = p.pid
-            os.kill(pid, signal.SIGINT)
+            if p.poll() is None:
+                p.send_signal(signal.SIGINT)
+                p.communicate()
+            raise
         except subprocess.CalledProcessError as e:
             out_str = e.output.decode(errors="replace")
             err_func(out_str)

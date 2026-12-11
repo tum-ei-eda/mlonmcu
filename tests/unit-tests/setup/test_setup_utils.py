@@ -17,6 +17,13 @@
 # limitations under the License.
 #
 
+import sys
+
+import pytest
+
+from mlonmcu.setup.utils import execute
+
+
 # from mlonmcu.setup.utils import (
 #     makeFlags,
 #     makeDirName,
@@ -43,8 +50,12 @@ def test_setup_makeDirName():
     pass
 
 
-# def test_setup_exec():
-#     pass
+@pytest.mark.parametrize("live", [True, False])
+def test_execute_propagates_child_interrupt(live):
+    script = "import signal; signal.signal(signal.SIGINT, signal.SIG_DFL); signal.raise_signal(signal.SIGINT)"
+    with pytest.raises(KeyboardInterrupt):
+        execute(sys.executable, "-c", script, live=live)
+
 #
 #
 # def test_setup_exec_getout():

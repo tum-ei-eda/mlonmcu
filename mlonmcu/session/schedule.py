@@ -23,6 +23,7 @@ import os
 import random
 import tarfile
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 import concurrent.futures
 from typing import List, Optional, Dict
@@ -590,6 +591,16 @@ class SessionScheduler:
         # self._process, self._postprocess = self._pick_process()
         _, self._postprocess = self._pick_process()
 
+    @contextmanager
+    def _open_executor(self, kwargs):
+        with self._executor_cls(**kwargs) as executor:
+            try:
+                yield executor
+            except KeyboardInterrupt:
+                # The default executor exit waits for queued work to run, too.
+                executor.shutdown(wait=True, cancel_futures=True)
+                raise
+
     def _reset_futures(self):
         self._futures = []
         # self._future_run_idx = {}
@@ -798,7 +809,7 @@ class SessionScheduler:
                 else:
                     max_workers_per_stage = self.num_workers
                 stage_executor_kwargs = {**self._executor_kwargs, "max_workers": max_workers_per_stage}
-                with self._executor_cls(**stage_executor_kwargs) as executor:
+                with self._open_executor(stage_executor_kwargs) as executor:
                     if self.progress:
                         pbar = init_progress(len(batches), msg=f"Processing stage {run_stage}")
                     else:
@@ -841,7 +852,7 @@ class SessionScheduler:
             if self.progress:
                 close_progress(pbar2)
         else:
-            with self._executor_cls(**self._executor_kwargs) as executor:
+            with self._open_executor(self._executor_kwargs) as executor:
                 if self.progress:
                     pbar = init_progress(
                         len(batches), msg="Processing batches" if self.use_batches else "Processing all runs"

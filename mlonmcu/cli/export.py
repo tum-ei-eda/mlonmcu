@@ -18,7 +18,7 @@
 #
 """Command line subcommand for exporting session and runs."""
 
-from mlonmcu.context.context import MlonMcuContext
+from mlonmcu.context.context import MlonMcuContext, EXPORT_ARCHIVES
 
 from mlonmcu.cli.common import (
     add_common_options,
@@ -31,8 +31,13 @@ def add_export_options(parser):
     export_parser.add_argument(
         "destination",
         nargs="?",
-        default="exported.zip",
-        help="Path to the output directory or archive (default: %(default)s)",
+        default=None,
+        help="Output directory or archive (.zip, .tar, .tar.gz, .tar.xz). Defaults to exported.zip.",
+    )
+    export_parser.add_argument("--format", choices=("zip", "tar"), help="Archive format (default: infer from filename)")
+    export_parser.add_argument("--compression", choices=("gz", "xz"), help="Compress the TAR archive with gzip or xz")
+    export_parser.add_argument(
+        "--no-checkpoints", action="store_true", help="Exclude run checkpoint metadata and saved checkpoint payloads"
     )
     export_parser.add_argument(
         "-f",
@@ -84,11 +89,31 @@ def add_export_options(parser):
 def get_parser(subparsers):
     """ "Define and return a subparser for the cleanup subcommand."""
     parser = subparsers.add_parser("export", description="Export session/run artifacts to a directory/archive.")
-    parser.set_defaults(func=handle)
+    parser.set_defaults(func=handle, export_parser=parser)
     add_common_options(parser)
     add_context_options(parser)
     add_export_options(parser)
     return parser
+
+
+def archive_destination(args):
+    dest = args.destination
+    if not args.format and not args.compression:
+        return dest or "exported.zip"
+    dest = dest or "exported"
+    suffix = next((ext for ext in EXPORT_ARCHIVES if dest.endswith(ext)), "")
+    fmt = args.format or ("zip" if suffix == ".zip" else "tar")
+    if suffix and not suffix.startswith("." + fmt):
+        args.export_parser.error("archive format conflicts with destination extension")
+    if args.compression and fmt != "tar":
+        args.export_parser.error("--compression requires a TAR archive")
+    if args.compression and suffix.startswith(".tar.") and suffix != ".tar." + args.compression:
+        args.export_parser.error("compression conflicts with destination extension")
+    if not suffix:
+        dest += "." + fmt
+    if args.compression and not dest.endswith("." + args.compression):
+        dest += "." + args.compression
+    return dest
 
 
 def handle(args):
@@ -96,9 +121,16 @@ def handle(args):
         if args.list:
             context.print_summary(sessions=True, runs=True, labels=True)
             return 0
-        dest = args.destination
+        dest = archive_destination(args)
         interactive = not args.force
         sids = args.session
         rids = args.run
         labels = args.label
-        context.export(dest, session_ids=sids, run_ids=rids, session_labels=labels, interactive=interactive)
+        context.export(
+            dest,
+            session_ids=sids,
+            run_ids=rids,
+            session_labels=labels,
+            interactive=interactive,
+            exclude_checkpoints=args.no_checkpoints,
+        )

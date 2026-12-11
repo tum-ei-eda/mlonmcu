@@ -64,7 +64,6 @@ class MlifPlatform(CompilePlatform, TargetPlatform):
             "xpulp",
             "memgraph_llvm_cdfg",
             "llvm_basic_block_sections",
-            "global_isel",
             "set_inputs",
             "get_outputs",
             "memgraph_llvm_cdfg",
@@ -119,7 +118,7 @@ class MlifPlatform(CompilePlatform, TargetPlatform):
     slim_cpp = cfg(True, cast=str2bool)
     garbage_collect = cfg(True, cast=str2bool)
     strip_strings = cfg(False, cast=str2bool)
-    global_isel = cfg(False, cast=str2bool)
+    global_isel = cfg(None, cast=str2bool)
     llvm_tune = cfg(None)
     llvm_post_misched = cfg(None, cast=lambda value: None if value is None else str2bool(value))
     extend_attrs = cfg(False, cast=str2bool)

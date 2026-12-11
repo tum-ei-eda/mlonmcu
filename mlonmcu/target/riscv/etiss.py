@@ -85,6 +85,7 @@ class EtissTarget(RVVTarget):
         "enable_xcorevbitmanip": False,
         "enable_xcorevsimd": False,
         "enable_xcorevhwlp": False,
+        "xcorev_seal5": False,
         "extra_int_config": {},
         "extra_bool_config": {},
         "extra_string_config": {},
@@ -127,6 +128,7 @@ class EtissTarget(RVVTarget):
     enable_xcorevbitmanip = cfg(False, cast=str2bool)
     enable_xcorevsimd = cfg(False, cast=str2bool)
     enable_xcorevhwlp = cfg(False, cast=str2bool)
+    xcorev_seal5 = cfg(False, cast=str2bool)
     extra_int_config = cfg({}, cast=str2dict)
     extra_bool_config = cfg({}, cast=str2dict)
     extra_string_config = cfg({}, cast=str2dict)
@@ -204,19 +206,19 @@ class EtissTarget(RVVTarget):
         required = set()
         if "xcorev" not in exts:
             if self.enable_xcorevmac:
-                required.add("xcvmac")
+                required.add("xcorevmac" if self.xcorev_seal5 else "xcvmac")
             if self.enable_xcorevmem:
-                required.add("xcvmem")
+                required.add("xcorevmem" if self.xcorev_seal5 else "xcvmem")
             if self.enable_xcorevbi:
-                required.add("xcvbi")
+                required.add("xcorevbi" if self.xcorev_seal5 else "xcvbi")
             if self.enable_xcorevalu:
-                required.add("xcvalu")
+                required.add("xcorevbi" if self.xcorev_seal5 else "xcvalu")
             if self.enable_xcorevbitmanip:
-                required.add("xcvbitmanip")
+                required.add("xcorevbitmanip" if self.xcorev_seal5 else "xcvbitmanip")
             if self.enable_xcorevsimd:
-                required.add("xcvsimd")
+                required.add("xcorevsimd" if self.xcorev_seal5 else "xcvsimd")
             if self.enable_xcorevhwlp:
-                required.add("xcvhwlp")
+                required.add("xcorevhwlp" if self.xorev_seal5 else "xcvhwlp")
         for ext in required:
             if ext not in exts:
                 exts.add(ext)
@@ -228,6 +230,7 @@ class EtissTarget(RVVTarget):
         # attrs.append("+unaligned-scalar-mem")
         # attrs = [x for x in attrs if x != "+c"]
         # attrs.append("-c")
+        # TODO: check xcorev_seal5 & + prefix!
         if self.enable_xcorevmac:
             if "xcorevmac" not in attrs:
                 attrs.append("+xcvmac")

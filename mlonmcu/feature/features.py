@@ -1586,6 +1586,7 @@ class XCoreV(TargetFeature, PlatformFeature, SetupFeature):
     bitmanip = cfg(True, cast=str2bool)
     simd = cfg(True, cast=str2bool)
     hwlp = cfg(True, cast=str2bool)
+    seal5 = cfg(False, cast=str2bool)
 
     def __init__(self, features=None, config=None):
         super().__init__("xcorev", features=features, config=config)
@@ -1607,6 +1608,7 @@ class XCoreV(TargetFeature, PlatformFeature, SetupFeature):
             config[f"{target}.enable_xcorevbitmanip"] = self.bitmanip
             config[f"{target}.enable_xcorevsimd"] = self.simd
             config[f"{target}.enable_xcorevhwlp"] = self.hwlp
+            config[f"{target}.xcorev_seal5"] = self.seal5
 
 
 @register_feature("xpulp")

@@ -1,6 +1,9 @@
+import pandas as pd
 import pytest
 
-from mlonmcu.session.postprocess import corev
+from mlonmcu.artifact import Artifact, ArtifactFormat
+from mlonmcu.report import Report
+from mlonmcu.session.postprocess import corev, get_postprocesses
 
 
 @pytest.mark.parametrize(
@@ -27,3 +30,16 @@ def test_classification(name, operands, expected):
 )
 def test_memory_form(operands, form):
     assert corev.dump_mnemonic("cv.lw", operands) == f"cv.lw_{form}"
+
+
+@pytest.mark.parametrize("platform", ["mlif", ["microtvm", "mlif"], "['mlif_litex', 'microtvm']", ["microtvm"]])
+def test_analyse_dump_accepts_mlif_in_multi_platform_runs(platform):
+    report = Report()
+    report.pre_df = pd.DataFrame({"Platform": [platform]})
+    dump = Artifact("generic_mlonmcu.dump", content="1000: 8082\tret\n", fmt=ArtifactFormat.TEXT)
+    result = get_postprocesses()["analyse_dump"]().post_run(report, [dump])
+    if platform == ["microtvm"]:
+        assert result == []
+    else:
+        assert result[0].name == "dump_counts.csv"
+        assert "ret,1," in result[0].content

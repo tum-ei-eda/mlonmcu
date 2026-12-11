@@ -806,6 +806,18 @@ class CompareRowsPostprocess(SessionPostprocess):
         report.main_df = main_df
 
 
+def _uses_mlif(report):
+    """Platform is a name for single-platform runs and a list for multi-platform runs."""
+    supported = {"mlif", "mlif_litex"}
+    for names in report.pre_df["Platform"]:
+        if isinstance(names, str):
+            # CSV reports serialize multi-platform lists using their Python repr.
+            names = ast.literal_eval(names) if names.startswith("[") else [names]
+        if not isinstance(names, (list, tuple)) or supported.isdisjoint(names):
+            return False
+    return True
+
+
 class AnalyseDumpPostprocess(RunPostprocess):
     """Counting static instructions."""
 
@@ -817,8 +829,7 @@ class AnalyseDumpPostprocess(RunPostprocess):
 
     def post_run(self, report, artifacts):
         """Called at the end of a run."""
-        platform = report.pre_df["Platform"]
-        if not platform.isin(["mlif", "mlif_litex"]).all():
+        if not _uses_mlif(report):
             return []
         ret_artifacts = []
         dump_artifact = lookup_artifacts(
@@ -1356,8 +1367,7 @@ class AnalyseLinkerMapPostprocess(RunPostprocess):
 
     def post_run(self, report, artifacts):
         """Called at the end of a run."""
-        platform = report.pre_df["Platform"]
-        if not platform.isin(["mlif", "mlif_litex"]).all():
+        if not _uses_mlif(report):
             return []
         ret_artifacts = []
         elf_artifact = lookup_artifacts(artifacts, name="generic_mlonmcu", fmt=ArtifactFormat.BIN, first_only=True)

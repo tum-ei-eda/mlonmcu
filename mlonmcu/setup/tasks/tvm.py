@@ -165,6 +165,9 @@ def build_tvm(context: MlonMcuContext, params=None, rebuild=False, verbose=False
         llvmConfig = str(llvm_dir / "bin" / "llvm-config")
         llvmConfigEscaped = str(llvmConfig).replace("/", "\\/")
         utils.copy(cfgFileSrc, cfgFile)
+        # MLonMCU builds the TVM libraries and does not use TVM's C++ test suite.
+        with cfgFile.open("a", encoding="utf-8") as config:
+            config.write("\nset(USE_GTEST OFF)\n")
         utils.execute(
             "sed",
             "-i",

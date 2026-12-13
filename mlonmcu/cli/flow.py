@@ -52,6 +52,9 @@ def get_parser(subparsers, parent=None):
     build.get_parser(subparsers)
     compile_.get_parser(subparsers)
     run.get_parser(subparsers)
+    from mlonmcu.cli.execute import get_parser as get_execute_parser
+
+    get_execute_parser(subparsers)
 
 
 def handle_list_components(args):
@@ -99,6 +102,16 @@ def handle(args):
     ):
         handle_list_components(args)
     else:
+        if getattr(args, "session", None) is not None and not any(
+            getattr(args, name, False) for name in ("resume", "retry", "rerun", "fork")
+        ):
+            raise ValueError("--session requires --resume, --retry, --rerun or --fork")
+        if getattr(args, "fork_until", None) is not None and not getattr(args, "fork", False):
+            raise ValueError("--fork-until requires --fork")
+        if getattr(args, "rerun", False):
+            from .replay import rerun
+
+            return rerun(args)
         if hasattr(args, "flow_func"):
             args.flow_func(args)
         else:

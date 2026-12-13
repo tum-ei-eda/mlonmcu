@@ -23,7 +23,7 @@ from mlonmcu.cli.compile import (
     handle as handle_compile,
     add_compile_options,
 )
-from mlonmcu.context.context import MlonMcuContext
+from mlonmcu.cli.common import flow_context
 from mlonmcu.session.run import RunStage
 
 
@@ -50,7 +50,7 @@ def check_args(context, args):
 
 
 def handle(args):
-    with MlonMcuContext(path=args.home, deps_lock="read") as context:
+    with flow_context(args) as context:
         check_args(context, args)
         handle_compile(args, context)
         kickoff_runs(args, RunStage.RUN, context)

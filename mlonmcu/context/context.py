@@ -25,10 +25,11 @@ import tempfile
 from typing import List, Union, Optional, Dict
 from pathlib import Path
 import filelock
+import yaml
 
 from mlonmcu.utils import ask_user
 from mlonmcu.logging import get_logger, set_log_file
-from mlonmcu.session.run import ArchivedRun
+from mlonmcu.session.run import ArchivedRun, RunInitializer
 from mlonmcu.session.session import Session
 from mlonmcu.setup.cache import TaskCache
 import mlonmcu.setup.utils as utils
@@ -218,6 +219,9 @@ def load_recent_sessions(env: Environment, count: int = None) -> List[Session]:
 
     for sid in session_ids:
         session_directory = sessions_directory / str(sid)
+        destination_file = session_directory / "destination.txt"
+        if destination_file.is_file():
+            session_directory = Path(destination_file.read_text().strip())
         # session_file = sessions_directory / str(sid) / "session.txt"
         # if not session_file.is_file():
         #     continue
@@ -231,8 +235,11 @@ def load_recent_sessions(env: Environment, count: int = None) -> List[Session]:
             run = ArchivedRun.from_dir(run_directory)
             # run.archived = True
             # run.dir = run_directory
+            run.idx = rid
+            run.dir = run_directory
             runs.append(run)
-        label = lookup_session_label(session_labels, sid)
+        label_file = session_directory / "label.txt"
+        label = label_file.read_text() if label_file.is_file() else lookup_session_label(session_labels, sid)
         if label is None:
             label = "unknown"
         session = Session(idx=sid, label=label, archived=True, dest=session_directory)
@@ -315,7 +322,7 @@ class MlonMcuContext:
 
     """
 
-    def __init__(self, name: str = None, path: str = None, deps_lock: str = "write"):
+    def __init__(self, name: str = None, path: str = None, deps_lock: str = "write", preserve_sessions=False):
         env_file = resolve_environment_file(name=name, path=path)
         assert env_file is not None, "Unable to find a MLonMCU environment"
         self.environment = UserEnvironment.from_file(env_file)  # TODO: move to __enter__
@@ -344,7 +351,7 @@ class MlonMcuContext:
         else:
             with lock:
                 self.sessions = load_recent_sessions(self.environment)
-                if self.environment.defaults.cleanup_auto:
+                if self.environment.defaults.cleanup_auto and not preserve_sessions:
                     logger.debug("Cleaning up old sessions automaticaly")
                     self.cleanup_sessions(keep=self.environment.defaults.cleanup_keep, interactive=False)
                     self.sessions = load_recent_sessions(self.environment)
@@ -353,6 +360,7 @@ class MlonMcuContext:
         self.cache = TaskCache()
         self.export_paths = set()
         self._previous_process_env = None
+        self._active_session = None
 
     def create_session(self, label="", config=None, dest: Optional[Union[str, Path]] = None):
         try:
@@ -362,21 +370,26 @@ class MlonMcuContext:
         else:
             with lock:
                 """Create a new session in the current context."""
-                self.sessions = load_recent_sessions(self.environment)
-                idx = self.session_idx + 1
+                active = {session.idx: session for session in self.sessions if session.active}
+                self.sessions = [active.get(session.idx, session) for session in load_recent_sessions(self.environment)]
+                idx = max((session.idx for session in self.sessions), default=-1) + 1
                 logger.debug("Creating a new session with idx %s", idx)
                 temp_directory = self.environment.paths["temp"].path
                 sessions_directory = temp_directory / "sessions"
                 sessions_directory.mkdir(exist_ok=True, parents=True)
                 session_dir = sessions_directory / str(idx)
                 session = Session(idx=idx, label=label, dest=dest if dest is not None else session_dir, config=config)
+                session_dir.mkdir(parents=True, exist_ok=False)
+                if dest is not None and Path(dest).resolve() != session_dir.resolve():
+                    (session_dir / "destination.txt").write_text(str(Path(dest).resolve()))
                 self.sessions.append(session)
+                self._active_session = session
                 self.session_idx = idx
                 # TODO: move this to a helper function
                 session_link = sessions_directory / "latest"
                 if os.path.islink(session_link):
                     os.unlink(session_link)
-                os.symlink(session_dir, session_link)
+                os.symlink(session.dir.resolve(), session_link)
         return session
 
     def load_cache(self):
@@ -394,7 +407,7 @@ class MlonMcuContext:
                             return
         logger.info("No cache found in deps directory")
 
-    def load_extensions(self):
+    def load_extensions(self, skip_loaded=False):
         """If available load the extensions.py scripts in the plugin directories"""
         if self.environment:
             allow_extensions = self.environment.vars.get("allow_extensions", False)
@@ -407,7 +420,7 @@ class MlonMcuContext:
                 extensions_file = plugins_dir / "extensions.py"
                 if extensions_file.is_file():
                     logger.info(f"Loading extensions.py ({hint})")
-                    process_extensions(extensions_file, desc=hint.lower())
+                    process_extensions(extensions_file, desc=hint.lower(), skip_loaded=skip_loaded)
 
         # global (user)
         plugins_dir = Path(get_plugins_dir())
@@ -420,7 +433,40 @@ class MlonMcuContext:
                     plugins_dir = self.environment.paths["plugins"].path
                     _load(plugins_dir, hint="Environment")
 
-    def get_session(self, label="", resume=False, config=None, dest=None) -> Session:
+    @property
+    def current_session(self):
+        """The selected session, which need not be the most recent session."""
+        return self._active_session or (self.sessions[-1] if self.sessions else None)
+
+    def find_session(self, selector=None):
+        """Select latest, an ID, or an exact unique label without changing session order."""
+        if not self.sessions:
+            raise RuntimeError("There is no recent session available")
+        if selector is None or selector is True or selector == "latest":
+            return self.sessions[-1]
+        text = str(selector)
+        if text.startswith("id:"):
+            try:
+                index = int(text[3:])
+            except ValueError as err:
+                raise ValueError(f"Invalid session ID: {text[3:]}") from err
+            matches = [session for session in self.sessions if session.idx == index]
+        elif text.startswith("label:"):
+            matches = [session for session in self.sessions if session.label == text[6:]]
+        elif text.isdecimal() or isinstance(selector, int):
+            matches = [session for session in self.sessions if session.idx == int(selector)]
+        else:
+            matches = [session for session in self.sessions if session.label == text]
+        if not matches:
+            raise RuntimeError(f"No session matches {selector!r}")
+        if len(matches) > 1:
+            ids = ", ".join(str(session.idx) for session in matches)
+            raise RuntimeError(f"Session label {selector!r} is ambiguous (IDs: {ids}); select an ID")
+        return matches[0]
+
+    def get_session(
+        self, label="", resume=False, config=None, dest=None, retry=False, session=None, fork=False, fork_until=None
+    ) -> Session:
         """Get an active session if available, else create a new one.
 
         Returns
@@ -428,16 +474,115 @@ class MlonMcuContext:
         Session:
             An active session
         """
-        if resume:
-            assert len(self.sessions) > 0, "There is no recent session available"
-            # session = self.sessions[-1]
-            assert False, "The latest session can not be resumed"
-            raise NotImplementedError
+        forking = fork is not False and fork is not None
+        if sum((bool(resume), bool(retry), forking)) > 1:
+            raise ValueError("--resume, --retry and --fork are mutually exclusive")
+        if fork_until is not None and not forking:
+            raise ValueError("--fork-until requires --fork")
+        if forking:
+            from mlonmcu.session.fork import fork_session
 
-        if self.session_idx < 0 or not self.sessions[-1].active:
-            self.create_session(label=label, config=config, dest=dest)
-        ret = self.sessions[-1]
-        return ret
+            if session is not None and fork is not True:
+                raise ValueError("Specify a session either after the mode flag or with --session, not both")
+            return fork_session(
+                self, session if session is not None else fork, label=label, config=config, dest=dest, until=fork_until
+            )
+        if resume or retry:
+            from mlonmcu.session.checkpoint import read
+
+            if not self.sessions:
+                raise RuntimeError("There is no recent session available")
+            mode_selector = resume if resume else retry
+            if session is not None and mode_selector is not True:
+                raise ValueError("Specify a session either after the mode flag or with --session, not both")
+            source = self.find_session(session if session is not None else mode_selector)
+            if dest is not None and Path(dest).resolve() != source.dir.resolve():
+                raise ValueError("Recovery must use the original session directory")
+            overrides = config or {}
+            if any(
+                not key.startswith("session.") and key not in ("runs_per_stage", "print_report") for key in overrides
+            ):
+                raise ValueError("Recovery only supports scheduling/session configuration overrides")
+            source_lock = filelock.FileLock(str(source.dir / ".lock"))
+            try:
+                source_lock.acquire(timeout=0)
+            except filelock.Timeout as err:
+                raise RuntimeError("Cannot recover a session while it is running") from err
+            try:
+                if (source.dir / "fork_incomplete").exists():
+                    raise RuntimeError("Cannot recover an incomplete fork; fork its original parent again")
+                manifest = source.dir / "session.yml"
+                if not manifest.is_file():
+                    raise RuntimeError("Cannot restore stages: this session has no persistent checkpoint manifest")
+                with manifest.open(encoding="utf-8") as handle:
+                    saved = yaml.safe_load(handle)
+                if saved.get("version") != 1:
+                    raise RuntimeError("Cannot restore stages: unsupported session checkpoint version")
+                runs = RunInitializer.from_file(manifest)
+                saved_config = {f"session.{key}": value for key, value in saved["config"].items()}
+                session = Session(
+                    idx=source.idx,
+                    label=label or (source.dir / "label.txt").read_text(),
+                    dest=source.dir,
+                    config={**saved_config, **overrides},
+                )
+                if session.executor not in ("thread_pool", "process_pool"):
+                    raise ValueError("Persistent recovery currently supports thread_pool and process_pool executors")
+                selected = 0
+                for run in runs:
+                    path = source.dir / "runs" / str(run.idx) / "checkpoint.json"
+                    state = read(path) if path.is_file() else None
+                    if state is None and (
+                        saved["status"] == "stopped" or (path.parent / "checkpoint_required").exists()
+                    ):
+                        raise RuntimeError(f"Cannot restore stages: missing checkpoint {path}")
+                    affected = (
+                        state is None
+                        or state["status"] in ("failed", "running")
+                        or run.idx in saved.get("retry_pending", [])
+                    )
+                    if state and state["status"] == "ready" and saved["status"] != "stopped":
+                        affected = True
+                    if state and saved["status"] == "running":
+                        required = {stage.name for stage in run.pipeline.through(saved["until"])}
+                        post = run.pipeline.postprocess_stage
+                        if post is not None:
+                            required.add(post.name)
+                        unfinished = required.intersection(state["active_stages"]) - set(state["completed"])
+                        affected = affected or bool(unfinished)
+                    eligible = affected if retry else not affected
+                    if state is None and not retry:
+                        raise RuntimeError("Session has unstarted/interrupted runs; use --retry")
+                    run.checkpoint = str(path) if state else None
+                    run.skip_processing = not eligible
+                    run._retry_pending = affected and not eligible
+                    selected += int(eligible)
+                    session.add_run(run)
+                if not selected:
+                    raise RuntimeError(
+                        "No eligible runs: use --retry for failures/interruptions or --resume for stopped runs"
+                    )
+                timestamp = source.dir / "timestamp.txt"
+                if timestamp.is_file():
+                    session.timestamp = timestamp.read_text()
+                session.parent = saved.get("parent")
+                session.recovering = True
+                session.session_lock = source_lock
+                session.open()
+                position = next(i for i, existing in enumerate(self.sessions) if existing.idx == source.idx)
+                self.sessions[position] = session
+                self._active_session = session
+                return session
+            except BaseException:
+                source_lock.release()
+                Path(source_lock.lock_file).unlink(missing_ok=True)
+                raise
+
+        if session is not None:
+            raise ValueError("--session requires --resume, --retry, --rerun or --fork")
+        if self.current_session is None or not self.current_session.active:
+            return self.create_session(label=label, config=config, dest=dest)
+        return self.current_session
 
     def __enter__(self):
         logger.debug("Enter MlonMcuContext")
@@ -498,7 +643,7 @@ class MlonMcuContext:
                     if not session_dir.is_dir():
                         # Skip / Dir does not exist
                         continue
-                    session_lock = session_dir / ".lock"
+                    session_lock = session.dir / ".lock"
                     if session_lock.is_file():
                         # Skip / Session locked (unclean or in progress)
                         continue

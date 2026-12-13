@@ -197,18 +197,63 @@ def add_flow_options(parser):
     flow_parser.add_argument(
         "-p",
         "--progress",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=False,
         help="Display progress bar (default: %(default)s)",
     )
     flow_parser.add_argument(
         "--noop",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=False,
         help="Skip processing of runs, just initialize (default: %(default)s)",
     )
-    flow_parser.add_argument(
+    recovery = flow_parser.add_mutually_exclusive_group()
+    recovery.add_argument(
         "--resume",
-        action="store_true",
-        help="Try to resume the latest session (default: %(default)s)",
+        nargs="?",
+        const=True,
+        default=False,
+        metavar="SESSION",
+        help="Continue stopped runs in the selected session (default: latest), restoring completed stages",
+    )
+    recovery.add_argument(
+        "--retry",
+        nargs="?",
+        const=True,
+        default=False,
+        metavar="SESSION",
+        help=(
+            "Continue failed/interrupted runs in the selected session (default: latest) "
+            "from their first incomplete stage"
+        ),
+    )
+    recovery.add_argument(
+        "--rerun",
+        nargs="?",
+        const=True,
+        default=False,
+        metavar="SESSION",
+        help="Repeat the selected session's saved command in a fresh session (default: latest)",
+    )
+    recovery.add_argument(
+        "--fork",
+        nargs="?",
+        const=True,
+        default=False,
+        metavar="SESSION",
+        help="Copy a parent's committed stages into a new independent session (default: latest)",
+    )
+    flow_parser.add_argument(
+        "--fork-until",
+        default=None,
+        metavar="STAGE",
+        help="Inherit completed stages through STAGE, dropping later parent results",
+    )
+    flow_parser.add_argument(
+        "--session",
+        metavar="ID_OR_LABEL",
+        default=None,
+        help="Source session ID or unique label for --resume, --retry, --rerun or --fork",
     )
     flow_parser.add_argument(  # TODO: move to compile.py?
         "-l",
@@ -272,13 +317,22 @@ def add_model_options(parser):
     )
 
 
+def flow_context(args):
+    """Preserve source sessions during recovery and command repetition."""
+    from mlonmcu.context.context import MlonMcuContext
+
+    preserve = any(getattr(args, name, False) for name in ("resume", "retry", "rerun", "fork", "_rerun_source"))
+    return MlonMcuContext(path=args.home, deps_lock="read", preserve_sessions=preserve)
+
+
 def kickoff_runs(args, until, context):
     assert len(context.sessions) > 0
-    session = context.sessions[-1]
+    session = getattr(context, "current_session", context.sessions[-1])
     # session.label = args.label
     config, config_gen = extract_config(args)
     # TODO: move into context/session
-    per_stage = True
+    # Executors which transfer whole runs cannot schedule individual stages.
+    per_stage = session.executor not in ("process_pool", "cmdline", "context", "rpc")
     print_report = True
     if "runs_per_stage" in config:
         value = config["runs_per_stage"]

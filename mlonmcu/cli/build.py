@@ -21,7 +21,7 @@
 from mlonmcu.flow import get_available_backend_names
 from mlonmcu.cli.common import kickoff_runs
 from mlonmcu.cli.load import handle as handle_load, add_load_options
-from mlonmcu.context.context import MlonMcuContext
+from mlonmcu.cli.common import flow_context
 from mlonmcu.session.run import RunStage, RunInitializer
 from mlonmcu.platform.lookup import get_platforms_targets, get_platforms_backends
 from .helper.parse import (
@@ -61,6 +61,9 @@ def get_parser(subparsers, parent=None):
 
 def _handle(args, context, require_target=False):
     handle_load(args, ctx=context)
+    if args.resume or getattr(args, "retry", False) or getattr(args, "fork", False):
+        _extend_recovered_runs(args, context)
+        return
     backends = extract_backend_names(args, context=context)
     targets = extract_target_names(args, context=context if require_target else None)
     platforms = extract_platform_names(args, context=context)
@@ -70,7 +73,7 @@ def _handle(args, context, require_target=False):
     platform_targets = get_platforms_targets(context, config=new_config)  # This will be slow?
 
     assert len(context.sessions) > 0
-    session = context.sessions[-1]
+    session = context.current_session
     new_runs = []
     for run in session.runs:
         if isinstance(run, RunInitializer) and run.frozen:
@@ -113,10 +116,44 @@ def _handle(args, context, require_target=False):
     session.runs = new_runs
 
 
+def _extend_recovered_runs(args, context):
+    """Allow selecting a previously unspecified backend/target, never replacing one."""
+    backends = args.backend or []
+    targets = args.target or []
+    if len(backends) > 1 or len(targets) > 1:
+        raise ValueError("Recovery does not expand backend or target sweeps")
+    if not backends and not targets and not args.platform:
+        return
+    session = context.current_session
+    for run in session.runs:
+        if backends and run.backend_name not in (None, backends[0]):
+            raise ValueError("Recovery cannot change a saved backend")
+        if targets and run.target_name not in (None, targets[0]):
+            raise ValueError("Recovery cannot change a saved target")
+        if args.platform and run.platform_names and set(args.platform) != set(run.platform_names):
+            raise ValueError("Recovery cannot change saved platforms")
+        platforms = run.platform_names or extract_platform_names(args, context=context)
+        if backends and run.backend_name is None:
+            candidates = get_platforms_backends(context)
+            platform = next((name for name in platforms if backends[0] in candidates[name]), None)
+            if platform is not None:
+                run.platform_names = list(dict.fromkeys([*(run.platform_names or []), platform]))
+            run.backend_name = backends[0]
+        if targets and run.target_name is None:
+            candidates = get_platforms_targets(context)
+            platform = next((name for name in platforms if targets[0] in candidates[name]), None)
+            if platform is None:
+                raise ValueError(f"No platform available for target {targets[0]}")
+            run.platform_names = list(dict.fromkeys([*(run.platform_names or []), platform]))
+            run.target_name = targets[0]
+        if args.platform and not run.platform_names:
+            run.platform_names = list(args.platform)
+
+
 def handle(args, ctx=None, require_target=False):
     if ctx:
         _handle(args, ctx, require_target=require_target)
     else:
-        with MlonMcuContext(path=args.home, deps_lock="read") as context:
+        with flow_context(args) as context:
             _handle(args, context, require_target=require_target)
             kickoff_runs(args, RunStage.BUILD, context)

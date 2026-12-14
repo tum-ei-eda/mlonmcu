@@ -57,3 +57,40 @@ def test_aggregate_corev_counts(tmp_path):
     report.pre_df.loc[2, "Run"] = 2
     with pytest.raises(ValueError, match="No CORE-V counts for run 2"):
         processor.post_session(report, artifacts)
+
+    report.post_df["Failing"] = [None, None, True]
+    processor.post_session(report, artifacts)
+    assert json.loads(report.post_df.GlobalXCVCounts[0])["cv.mac"] == 5
+
+    report.post_df["Failing"] = True
+    assert processor.post_session(report, artifacts) == []
+
+
+def test_frontend_corev_counts(tmp_path):
+    report = Report()
+    report.pre_df = pd.DataFrame(
+        {"Run": [0, 1, 1, 2, 3], "Frontend": ["mathis", "embench", "embench", "mathis", "embench"]}
+    )
+    report.post_df = pd.DataFrame({"Failing": [False, False, False, False, True]})
+    artifacts = [Artifact("label.txt", path=tmp_path / "label.txt", fmt=ArtifactFormat.PATH, flags=["label"])]
+    for run, rows in enumerate(["cv.mulu,2\n", "cv.mac,7\ncv.mulun,1\n", "cv.mulun,3\n"]):
+        directory = tmp_path / "runs" / str(run)
+        directory.mkdir(parents=True)
+        (directory / "cv_counts.csv").write_text("Instruction,Count\n" + rows)
+    processor = get_postprocesses()["aggregate_corev_counts"](config={"aggregate_corev_counts.to_df": True})
+    tables = {a.name: pd.read_csv(StringIO(a.content)) for a in processor.post_session(report, artifacts)}
+    counts = tables["frontend_cv_counts.csv"].set_index(["Frontend", "Instruction"])
+    assert counts.loc[("mathis", "cv.mulu"), "ShareOfCoreV"] == pytest.approx(2 / 5)
+    assert counts.loc[("embench", "cv.mac"), "Count"] == 7
+    sets = tables["frontend_cv_ext_counts.csv"].set_index(["Frontend", "Set"])
+    assert sets.loc[("mathis", "XCVMac"), ["Count", "UniqueEmitted", "Available"]].tolist() == [5, 1, 18]
+    assert sets.loc[("embench", "XCVTotal"), "Coverage"] == pytest.approx(2 / 320)
+    assert sets.loc[("embench", "XCVElw"), "Coverage"] == 0
+    assert json.loads(report.post_df.FrontendXCVCounts[2]) == {"cv.mac": 7, "cv.mulun": 1}
+    assert json.loads(report.post_df.FrontendXCVExtCounts[0]) == {"XCVMac": 5}
+    assert json.loads(report.post_df.FrontendXCVExtCoverage[3])["XCVMac"]["UniqueEmitted"] == 1
+    assert counts.index[-1] == ("Total", "XCVTotal")
+    assert counts.iloc[-1].tolist() == [13, 1.0]
+    assert sets.index[-1] == ("Total", "XCVTotal")
+    assert sets.iloc[-1].tolist() == pytest.approx([13, 1.0, 2, 320, 2 / 320])
+    pd.testing.assert_frame_equal(sets.loc["Total"], tables["global_cv_ext_counts.csv"].set_index("Set"))

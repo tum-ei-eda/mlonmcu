@@ -955,7 +955,7 @@ class AnalyseCoreVCountsPostprocess(RunPostprocess):
 
 
 class AggregateCoreVCountsPostprocess(SessionPostprocess):
-    """Sum static CORE-V instruction and extension-set counts across compiled runs."""
+    """Aggregate static CORE-V counts and distinct instruction coverage globally and by frontend."""
 
     to_df = cfg(False, cast=str2bool)
     to_file = cfg(True, cast=str2bool)
@@ -963,31 +963,8 @@ class AggregateCoreVCountsPostprocess(SessionPostprocess):
     def __init__(self, features=None, config=None):
         super().__init__("aggregate_corev_counts", features=features, config=config)
 
-    def post_session(self, report, artifacts):
-        if not (self.to_df or self.to_file):
-            raise ValueError("aggregate_corev_counts requires to_df or to_file")
-        labels = lookup_artifacts(artifacts, flags=("label",), first_only=True)
-        if not labels:
-            raise ValueError("aggregate_corev_counts requires the session directory")
-        runs_dir = Path(labels[0].path).parent / "runs"
-        counts = Counter()
-        for run_id in report.pre_df["Run"].unique():
-            run_dir = runs_dir / str(run_id)
-            # Only inspect stage export locations. Checkpoints may contain
-            # additional links or historical copies of the same CSV.
-            roots = [run_dir, *run_dir.glob("stages/*")]
-            dirs = [directory for root in roots for directory in (root, *root.glob("sub/*"))]
-            inputs = [directory / "cv_counts.csv" for directory in dirs if (directory / "cv_counts.csv").is_file()]
-            if not inputs:
-                raise ValueError(f"No CORE-V counts for run {run_id}. Run analyse_dump and analyse_corev_counts first.")
-            for path in inputs:
-                with path.open(newline="", encoding="utf-8") as handle:
-                    reader = csv.DictReader(handle)
-                    if not {"Instruction", "Count"}.issubset(reader.fieldnames or []):
-                        raise ValueError(f"Expected Instruction and Count columns in {path}")
-                    for row in reader:
-                        counts[row["Instruction"]] += int(row["Count"])
-
+    @staticmethod
+    def _summarize(counts):
         ordered = dict(sorted(counts.items(), key=lambda item: (-item[1], item[0])))
         total = sum(counts.values())
         set_counts = Counter()
@@ -1019,17 +996,98 @@ class AggregateCoreVCountsPostprocess(SessionPostprocess):
             }
             rows.append({"Set": ext, "Count": count, "ShareOfCoreV": count / total if total else 0.0, **coverage[ext]})
 
-        if self.to_df:
-            report.post_df["GlobalXCVCounts"] = json.dumps(ordered)
-            report.post_df["GlobalXCVExtCounts"] = json.dumps(dict(set_counts))
-            report.post_df["GlobalXCVExtCoverage"] = json.dumps(coverage)
+        metrics = {"XCVCounts": ordered, "XCVExtCounts": dict(set_counts), "XCVExtCoverage": coverage}
+        return metrics, rows
+
+    @staticmethod
+    def _tables(metrics, rows):
+        instructions = pd.DataFrame(metrics["XCVCounts"].items(), columns=["Instruction", "Count"])
+        total = sum(metrics["XCVCounts"].values())
+        instructions["ShareOfCoreV"] = instructions["Count"] / total if total else 0.0
+        return instructions, pd.DataFrame(rows).astype({"Available": "Int64"})
+
+    def post_session(self, report, artifacts):
+        if not (self.to_df or self.to_file):
+            raise ValueError("aggregate_corev_counts requires to_df or to_file")
+        labels = lookup_artifacts(artifacts, flags=("label",), first_only=True)
+        if not labels:
+            raise ValueError("aggregate_corev_counts requires the session directory")
+        runs_dir = Path(labels[0].path).parent / "runs"
+        counts = Counter()
+        by_frontend = defaultdict(Counter)
+        frontends = None
+        if "Frontend" in report.pre_df:
+            # Runs with multiple frontends form one group so their counts remain additive.
+            frontends = report.pre_df["Frontend"].map(
+                lambda value: json.dumps(value) if isinstance(value, (list, tuple)) else value
+            ).fillna("Unknown")
+            run_frontends = frontends.groupby(report.pre_df["Run"]).first()
+        runs = report.pre_df["Run"]
+        if "Failing" in report.post_df:
+            failed = runs[report.post_df["Failing"].eq(True).fillna(False)].unique()
+            if len(failed):
+                logger.warning("Excluding %d failed runs from the CORE-V summary", len(failed))
+                runs = runs[~runs.isin(failed)]
+                if runs.empty:
+                    return []
+        for run_id in runs.unique():
+            run_counts = Counter()
+            run_dir = runs_dir / str(run_id)
+            # Only inspect stage export locations. Checkpoints may contain
+            # additional links or historical copies of the same CSV.
+            roots = [run_dir, *run_dir.glob("stages/*")]
+            dirs = [directory for root in roots for directory in (root, *root.glob("sub/*"))]
+            inputs = [directory / "cv_counts.csv" for directory in dirs if (directory / "cv_counts.csv").is_file()]
+            if not inputs:
+                raise ValueError(f"No CORE-V counts for run {run_id}. Run analyse_dump and analyse_corev_counts first.")
+            for path in inputs:
+                with path.open(newline="", encoding="utf-8") as handle:
+                    reader = csv.DictReader(handle)
+                    if not {"Instruction", "Count"}.issubset(reader.fieldnames or []):
+                        raise ValueError(f"Expected Instruction and Count columns in {path}")
+                    for row in reader:
+                        run_counts[row["Instruction"]] += int(row["Count"])
+            counts.update(run_counts)
+            if frontends is not None:
+                by_frontend[run_frontends.at[run_id]].update(run_counts)
+
+        metrics, global_rows = self._summarize(counts)
         outputs = []
+        if self.to_df:
+            for name, value in metrics.items():
+                report.post_df[f"Global{name}"] = json.dumps(value)
         if self.to_file:
-            instructions = pd.DataFrame(ordered.items(), columns=["Instruction", "Count"])
-            instructions["ShareOfCoreV"] = instructions["Count"] / total if total else 0.0
-            sets = pd.DataFrame(rows).astype({"Available": "Int64"})
-            for name, table in (("global_cv_counts.csv", instructions), ("global_cv_ext_counts.csv", sets)):
+            instructions, global_extensions = self._tables(metrics, global_rows)
+            for name, table in (("global_cv_counts.csv", instructions), ("global_cv_ext_counts.csv", global_extensions)):
                 outputs.append(Artifact(name, content=table.to_csv(index=False), fmt=ArtifactFormat.TEXT))
+
+        group_metrics = defaultdict(dict)
+        group_tables = defaultdict(list)
+        for frontend, group_counts in sorted(by_frontend.items()):
+            metrics, rows = self._summarize(group_counts)
+            if self.to_df:
+                for name, value in metrics.items():
+                    group_metrics[name][frontend] = json.dumps(value)
+            if self.to_file:
+                instructions, extensions = self._tables(metrics, rows)
+                for name, table in (
+                    ("frontend_cv_counts.csv", instructions),
+                    ("frontend_cv_ext_counts.csv", extensions),
+                ):
+                    table.insert(0, "Frontend", frontend)
+                    group_tables[name].append(table)
+        for name, groups in group_metrics.items():
+            report.post_df[f"Frontend{name}"] = frontends.map(groups)
+        if group_tables:
+            total = global_rows[-1]  # XCVTotal across all contributing runs.
+            group_tables["frontend_cv_counts.csv"].append(pd.DataFrame([{
+                "Frontend": "Total", "Instruction": "XCVTotal",
+                "Count": total["Count"], "ShareOfCoreV": total["ShareOfCoreV"],
+            }]))
+            group_tables["frontend_cv_ext_counts.csv"].append(global_extensions.assign(Frontend="Total"))
+        for name, tables in group_tables.items():
+            content = pd.concat(tables, ignore_index=True).to_csv(index=False)
+            outputs.append(Artifact(name, content=content, fmt=ArtifactFormat.TEXT))
         return outputs
 
 

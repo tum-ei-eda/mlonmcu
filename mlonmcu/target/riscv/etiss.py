@@ -212,7 +212,7 @@ class EtissTarget(RVVTarget):
             if self.enable_xcorevbi:
                 required.add("xcorevbi" if self.xcorev_seal5 else "xcvbi")
             if self.enable_xcorevalu:
-                required.add("xcorevbi" if self.xcorev_seal5 else "xcvalu")
+                required.add("xcorevalu" if self.xcorev_seal5 else "xcvalu")
             if self.enable_xcorevbitmanip:
                 required.add("xcorevbitmanip" if self.xcorev_seal5 else "xcvbitmanip")
             if self.enable_xcorevsimd:

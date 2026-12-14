@@ -218,7 +218,7 @@ class EtissTarget(RVVTarget):
             if self.enable_xcorevsimd:
                 required.add("xcorevsimd" if self.xcorev_seal5 else "xcvsimd")
             if self.enable_xcorevhwlp:
-                required.add("xcorevhwlp" if self.xorev_seal5 else "xcvhwlp")
+                required.add("xcorevhwlp" if self.xcorev_seal5 else "xcvhwlp")
         for ext in required:
             if ext not in exts:
                 exts.add(ext)

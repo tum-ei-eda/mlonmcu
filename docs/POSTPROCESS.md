@@ -54,6 +54,29 @@ adds the identity, timing, and total-area Vivado metrics. The pre-existing
 when `Total Cycles` is available, `Estimated latency at Fmax [ms]`.
 
 
+### Combine separate frontend sessions
+
+Run each frontend in its own session. For CORE-V coverage, include
+`--post analyse_dump --post analyse_corev_counts` when compiling each frontend
+to save the per-run counts. After the sessions finish, pass their IDs or unique
+labels to `combine` and choose a new directory for the combined report.
+
+```bash
+mlonmcu combine -H workspace 67 68 -o build/combined-coremark-polybench
+mlonmcu postprocess -H workspace --session-dir build/combined-coremark-polybench \
+  aggregate_corev_counts -c aggregate_corev_counts.to_df=1
+```
+
+The example combines CoreMark and PolyBench. Supply all five session IDs in
+the first command for a five-frontend report. Each row keeps its original
+`Session` and `SourceRun`; the combined `Run` identifies its artifact directory.
+Keep the source session directories in place because the combined directory
+links to their artifacts. You can repeat the second command later or select a
+different postprocessor. The CORE-V summaries are recomputed from per-run
+counts, so an instruction emitted in several sessions counts once toward
+global coverage. The global and per-frontend CSVs are written beside the
+combined report.
+
 ### RVV bench instruction reports
 
 Add `--post rvv_bench` to a scalar or vector instruction benchmark flow to

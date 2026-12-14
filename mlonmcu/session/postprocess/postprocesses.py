@@ -833,11 +833,10 @@ class AnalyseDumpPostprocess(RunPostprocess):
             return []
         ret_artifacts = []
         dump_artifact = lookup_artifacts(
-            artifacts, name="generic_mlonmcu.dump", fmt=ArtifactFormat.TEXT, first_only=True
+            artifacts, name="generic_mlonmcu.dump", first_only=True
         )
         assert len(dump_artifact) == 1, "Dump artifact not found!"
-        dump_artifact = dump_artifact[0]
-        content = dump_artifact.content
+        content = dump_artifact[0].convert(ArtifactFormat.TEXT).content
         # GNU and LLVM objdump separate the address and encoding differently,
         # but both put a tab before the instruction mnemonic.
         instruction = re.compile(r"^\s*[0-9a-fA-F]+:\s*[0-9a-fA-F ]+\t\s*(\S+)(?:\s+(.*))?$")
@@ -880,10 +879,9 @@ class AnalyseCoreVCountsPostprocess(RunPostprocess):
     def post_run(self, report, artifacts):
         """Called at the end of a run."""
         ret_artifacts = []
-        count_artifact = lookup_artifacts(artifacts, name="dump_counts.csv", fmt=ArtifactFormat.TEXT, first_only=True)
+        count_artifact = lookup_artifacts(artifacts, name="dump_counts.csv", first_only=True)
         assert len(count_artifact) == 1, "To use analyse_corev_counts postprocess, analyse_dump needs to run first."
-        count_artifact = count_artifact[0]
-        content = count_artifact.content
+        content = count_artifact[0].convert(ArtifactFormat.TEXT).content
 
         lines = content.split("\n")
 

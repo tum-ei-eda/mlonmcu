@@ -7,7 +7,9 @@
 #
 """Apply a session postprocess to an archived MLonMCU session."""
 
+from ast import literal_eval
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pandas as pd
 import yaml
@@ -23,8 +25,23 @@ from mlonmcu.session.postprocess.postprocess import RunPostprocess, SessionPostp
 # These columns are produced by Run.get_report().  A report is persisted as one
 # dataframe, so use the known boundaries to recreate the three report sections
 # expected by session postprocesses.
-PRE_COLUMNS = {"Session", "Run", "Model", "Frontend", "Framework", "Backend", "Platform", "Target"}
+PRE_COLUMNS = {"Session", "SourceRun", "Run", "Model", "Frontend", "Framework", "Backend", "Platform", "Target"}
 POST_COLUMNS = {"Features", "Config", "Postprocesses", "Stages", "Comment", "Failing", "Reason"}
+
+COREV_SUMMARY_COLUMNS = {
+    scope + metric
+    for scope in ("Global", "Frontend")
+    for metric in ("XCVCounts", "XCVExtCounts", "XCVExtCoverage")
+}
+POST_COLUMNS.update(COREV_SUMMARY_COLUMNS)
+
+
+def saved_report_path(session_dir):
+    for name in ("report.csv", "report.xlsx"):
+        path = session_dir / name
+        if path.is_file():
+            return path
+    raise RuntimeError(f"Saved report does not exist in {session_dir}")
 
 
 def load_report(path):
@@ -36,6 +53,18 @@ def load_report(path):
         df = pd.read_excel(path)
     else:
         raise ValueError(f"Unsupported report format: {path.suffix}")
+
+    def restore_collection(value):
+        if isinstance(value, str) and value.startswith(("{", "[")):
+            try:
+                return literal_eval(value)
+            except (ValueError, SyntaxError):
+                pass  # Keep custom representations from older or plugin-generated reports.
+        return value
+
+    for column in ("Config", "Features", "Postprocesses", "Stages"):
+        if column in df:
+            df[column] = df[column].map(restore_collection)
 
     report = Report()
     report.pre_df = df[[column for column in df.columns if column in PRE_COLUMNS]].copy()
@@ -68,6 +97,9 @@ def get_run_artifacts(run_dir):
             path = Path(run_dir) / item["name"]
         else:
             path = Path(path)
+        local = Path(run_dir) / item["name"]
+        if local.is_file():
+            path = local
         if path.exists():
             # Artifact contents are not saved in artifacts.yml. PATH preserves
             # the on-disk artifact while retaining the flags used by run
@@ -89,7 +121,25 @@ def apply_run_postprocess(postprocess, report, session_dir):
         run_dir = Path(session_dir) / "runs" / str(run_id)
         artifacts = postprocess.post_run(run_report, get_run_artifacts(run_dir)) or []
         for artifact in artifacts:
-            artifact.export(run_dir)
+            target = run_dir / artifact.name
+            if target.is_symlink():
+                # Replace a linked input locally when regenerating a run artifact.
+                with TemporaryDirectory(dir=run_dir) as tmp:
+                    artifact.export(Path(tmp))
+                    (Path(tmp) / artifact.name).replace(target)
+                    artifact.path = target
+            else:
+                artifact.export(run_dir)
+        if artifacts:
+            manifest = run_dir / "artifacts.yml"
+            data = (yaml.safe_load(manifest.read_text()) or {}) if manifest.is_file() else {}
+            names = {artifact.name for artifact in artifacts}
+            retained = [item for item in data.get("artifacts", []) if item["name"] not in names]
+            data["artifacts"] = retained + [artifact.serialize() for artifact in artifacts]
+            with TemporaryDirectory(dir=run_dir) as tmp:
+                updated = Path(tmp) / manifest.name
+                updated.write_text(yaml.safe_dump(data), encoding="utf-8")
+                updated.replace(manifest)
         for attr, run_df in (
             ("pre_df", run_report.pre_df),
             ("main_df", run_report.main_df),
@@ -113,7 +163,8 @@ def add_postprocess_options(parser):
         nargs="+",
         help="Session postprocess to apply",
     )
-    postprocess_parser.add_argument(
+    source = postprocess_parser.add_mutually_exclusive_group()
+    source.add_argument(
         "-s",
         "--session",
         metavar="SESSION",
@@ -121,6 +172,7 @@ def add_postprocess_options(parser):
         default=-1,
         help="Saved session id to postprocess (default: latest session)",
     )
+    source.add_argument("--session-dir", type=Path, help="Archived or combined report directory")
     postprocess_parser.add_argument(
         "-o",
         "--output",
@@ -150,27 +202,15 @@ def get_parser(subparsers):
 
 def handle(args):
     with MlonMcuContext(path=args.home, deps_lock="read") as context:
-        if not context.sessions:
-            raise RuntimeError("There are no saved sessions in this environment")
-        session = (
-            context.sessions[-1]
-            if args.session == -1
-            else next((item for item in context.sessions if item.idx == args.session), None)
-        )
-        if session is None:
-            available = ", ".join(str(item.idx) for item in context.sessions)
-            raise RuntimeError(f"Session {args.session} was not found (available: {available})")
-
-        report_path = next(
-            (path for path in (session.dir / "report.csv", session.dir / "report.xlsx") if path.is_file()), None
-        )
-        if report_path is None:
-            raise RuntimeError(f"Saved report does not exist in {session.dir}")
+        session_dir = args.session_dir
+        if session_dir is None:
+            session_dir = context.find_session(None if args.session == -1 else args.session).dir
+        report_path = saved_report_path(session_dir)
         report = load_report(report_path)
         config, _ = extract_config(args)
         output = Path(args.output) if args.output is not None else report_path
         output.parent.mkdir(parents=True, exist_ok=True)
-        session_artifacts = get_session_artifacts(session.dir)
+        session_artifacts = get_session_artifacts(session_dir)
         for name in args.postprocess:
             postprocess_cls = get_postprocesses()[name]
             postprocess = postprocess_cls(config={**context.environment.vars, **config})
@@ -180,7 +220,7 @@ def handle(args):
                 for artifact in artifacts:
                     artifact.export(output.parent)
             elif isinstance(postprocess, RunPostprocess):
-                apply_run_postprocess(postprocess, report, session.dir)
+                apply_run_postprocess(postprocess, report, session_dir)
             else:
                 raise RuntimeError(f"Unsupported postprocess type: {type(postprocess).__name__}")
 

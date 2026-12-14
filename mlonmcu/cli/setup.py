@@ -18,6 +18,12 @@
 #
 """Command line subcommand for installing a mlonmcu environment."""
 
+import subprocess
+import sys
+from pathlib import Path
+
+from mlonmcu.environment.python_utils import get_venv_python
+from mlonmcu.utils import ask_user, in_virtualenv
 from mlonmcu.context.context import MlonMcuContext
 from mlonmcu.setup import setup
 
@@ -33,7 +39,6 @@ from .helper.parse import extract_config_and_feature_names
 def add_setup_options(parser):
     setup_parser = parser.add_argument_group("setup options")
     setup_parser.add_argument(
-        "-f",
         "--feature",
         type=str,
         metavar="FEATURE",
@@ -82,6 +87,17 @@ def add_setup_options(parser):
         help="Generate requirements_addition.txt listing the dependent python packages.",
     )
     setup_parser.add_argument(
+        "--install-requirements",
+        action="store_true",
+        help="Generate requirements_addition.txt and install it into the workspace venv.",
+    )
+    setup_parser.add_argument(
+        "-f",
+        "--force",
+        action="store_true",
+        help="Allow --install-requirements to use the active custom venv without prompting.",
+    )
+    setup_parser.add_argument(
         "--task",
         type=str,
         nargs=1,
@@ -106,7 +122,36 @@ def get_parser(subparsers):
     return parser
 
 
+def install_requirements(environment, force=False):
+    home = Path(environment.home)
+    venv = environment.python.venv
+    # Interactive init also creates the workspace launcher, even in older
+    # environments whose environment.yml does not record python.venv.
+    if venv is None and (home / "mlonmcu").is_file():
+        venv = home / ".venv"
+    if venv and venv.resolve().is_relative_to(home.resolve()) and get_venv_python(venv).is_file():
+        python = get_venv_python(venv)
+    else:
+        if not in_virtualenv():
+            raise SystemExit("No workspace venv or active virtual environment. Activate a venv and retry.")
+        python = Path(sys.executable)
+        if not force:
+            if not sys.stdin.isatty():
+                raise SystemExit(f"Use --force to install requirements into the active venv using {python}.")
+            try:
+                confirmed = ask_user(
+                    f"Install workspace requirements using {python}?", default=False, yes_keys=["y", "yes", "j", "ja"]
+                )
+            except EOFError:
+                confirmed = False
+            if not confirmed:
+                raise SystemExit("Installation cancelled.")
+    subprocess.run([str(python), "-m", "pip", "install", "-r", str(home / "requirements_addition.txt")], check=True)
+
+
 def handle(args):
+    if args.install_requirements and (args.visualize or args.list or args.task):
+        raise SystemExit("--install-requirements cannot be combined with --visualize, --list or --task.")
     with MlonMcuContext(path=args.home, deps_lock="write") as context:
         # config, features = extract_config_and_init_features(args)
         config, _, _, _ = extract_config_and_feature_names(args)
@@ -124,6 +169,9 @@ def handle(args):
                 progress=args.progress,
                 rebuild=args.rebuild,
             )
+        elif args.install_requirements:
+            installer.generate_requirements()
+            install_requirements(context.environment, args.force)
         elif args.generate_requirements:
             installer.generate_requirements()
             print(

@@ -1388,13 +1388,12 @@ class AutoVectorize(PlatformFeature):
     @property
     def force_vector_interleave(self):
         value = self.config["force_vector_interleave"]
-        # bool not allowed!
-        if value is None:
+        if value is None or isinstance(value, bool):
             return "OFF"
         if isinstance(value, str):
             value = int(value)
         assert isinstance(value, int)
-        if value <= 1:
+        if value < 1:
             return "OFF"
         return value
 

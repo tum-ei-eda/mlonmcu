@@ -11,6 +11,15 @@ from mlonmcu.feature.feature import (
     TargetFeature,
 )
 from mlonmcu.feature.type import FeatureType
+from mlonmcu.feature.features import get_available_features
+
+
+@pytest.mark.parametrize("value,expected", [(None, "OFF"), (0, "OFF"), (True, "OFF"), (1, 1), ("1", 1), ("4", 4)])
+def test_auto_vectorize_interleave_definition(value, expected):
+    config = {} if value is None else {"auto_vectorize.force_vector_interleave": value}
+    feature = get_available_features(feature_name="auto_vectorize")["auto_vectorize"]
+    definitions = feature(config=config).get_platform_defs("mlif")
+    assert definitions["RISCV_AUTO_VECTORIZE_FORCE_VECTOR_INTERLEAVE"] == expected
 
 
 def test_feature_base_configuration_and_representation():

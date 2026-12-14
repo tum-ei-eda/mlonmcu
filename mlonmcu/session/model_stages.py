@@ -235,7 +235,7 @@ class ModelTransformStage(Stage):
                 config["_calibration_samples"] = validation_inputs(context, variant)
             elif isinstance(self, QuantizeStage) and config.get("representative_data") == "auto":
                 config["_calibration_samples"] = validation_inputs(context, variant)
-            self.transform(Path(models[0].path), output, config)
+            transform_metrics = self.transform(Path(models[0].path), output, config)
             if not output.is_file():
                 raise RuntimeError(f"{context.key.name} did not produce {output}")
             result.artifacts[variant] = [
@@ -246,6 +246,8 @@ class ModelTransformStage(Stage):
                 f"{context.key.name.title()} time [s]": time.monotonic() - started,
                 "Output model size [bytes]": output.stat().st_size,
             }
+            if transform_metrics:
+                result.metrics[variant].update(transform_metrics)
         return result
 
 
@@ -418,7 +420,7 @@ class QuantizeStage(ModelTransformStage):
 class ConvertStage(ModelTransformStage):
     """Select conversion per model and consumer; preserve already suitable formats."""
 
-    options = {"opset", "input_layouts", "output_layouts"}
+    options = {"opset", "input_layouts", "output_layouts", "optimize_layouts"}
 
     def validate(self, context):
         super().validate(context)
@@ -428,11 +430,17 @@ class ConvertStage(ModelTransformStage):
                 raise ValueError(f"{key} must map tensor names to layout pairs")
             for layouts in changes.values():
                 layout_permutation(layouts)
-        if context.config.get("input_layouts") or context.config.get("output_layouts"):
+        if not isinstance(context.config.get("optimize_layouts", False), bool):
+            raise ValueError("optimize_layouts must be a boolean")
+        if (
+            context.config.get("input_layouts")
+            or context.config.get("output_layouts")
+            or context.config.get("optimize_layouts")
+        ):
             for models in context.inputs["model"].values():
                 source = model_format(models[0], context.config.get("input_format"))
                 if self.target_format(context, source) != "onnx":
-                    raise ValueError("Layout rewriting currently requires ONNX output")
+                    raise ValueError("Layout rewriting/optimization currently requires ONNX output")
         opset = context.config.get("opset", 15)
         if type(opset) is not int or opset < 1:
             raise ValueError("opset must be a positive integer")
@@ -443,16 +451,21 @@ class ConvertStage(ModelTransformStage):
         source_format = config.get("input_format", source.suffix.lstrip(".").lower())
         if source_format == output.suffix.lstrip("."):
             shutil.copyfile(source, output)
-            self.rewrite_layouts(output, config)
-            return
-        if (source_format, output.suffix) != ("tflite", ".onnx"):
+        elif (source_format, output.suffix) == ("tflite", ".onnx"):
+            try:
+                from tf2onnx.convert import from_tflite
+            except ImportError as exc:
+                raise RuntimeError("CONVERT requires tf2onnx and TensorFlow; install mlonmcu[tflite2onnx]") from exc
+            from_tflite(str(source), opset=config.get("opset", 15), output_path=str(output))
+        else:
             raise ValueError(f"No conversion path from {source_format} to {output.suffix}")
-        try:
-            from tf2onnx.convert import from_tflite
-        except ImportError as exc:
-            raise RuntimeError("CONVERT requires tf2onnx and TensorFlow; install mlonmcu[tflite2onnx]") from exc
-        from_tflite(str(source), opset=config.get("opset", 15), output_path=str(output))
         self.rewrite_layouts(output, config)
+        if config.get("optimize_layouts", False):
+            if output.suffix != ".onnx":
+                raise ValueError("Layout optimization currently requires ONNX output")
+            from .onnx_layout import optimize_layouts
+
+            return optimize_layouts(output)
 
     def rewrite_layouts(self, output, config):
         inputs, outputs = config.get("input_layouts", {}), config.get("output_layouts", {})

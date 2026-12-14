@@ -417,7 +417,8 @@ layout pairs; layouts are never inferred from tensor dimensions::
 Use the actual graph boundary names. Both directions are supported for
 ``NWC``/``NCW``, ``NHWC``/``NCHW``, and ``NDHWC``/``NCDHW``. Unlisted tensors
 retain their layouts. The stage changes boundary shapes and inserts transposes;
-it does not promise a particular internal layout or optimize the transposes away.
+it does not promise a particular internal layout. Optional internal transpose
+optimization is described below.
 Unknown tensor names and rank mismatches raise errors. TFLite output layout
 rewriting is not supported.
 
@@ -427,6 +428,79 @@ the converted model's layout. The original LOAD input/reference output artifacts
 are preserved; external inference callers and downstream validation fixtures
 must use or account for the converted model's input/output layouts. In particular,
 changing output layout requires adjusting reference output comparison accordingly.
+
+Conversion without quantization
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Use ``convert_model`` for conversion or layout changes without inserting QUANTIZE::
+
+    mlonmcu flow build MODEL --backend BACKEND -f convert_model \
+      -c convert_model.output_format=onnx \
+      -c 'convert_model.input_layouts={"x": ["NHWC", "NCHW"]}'
+
+Replace ``x`` with the actual boundary tensor name and declare its actual source
+layout. This supports float TFLite-to-ONNX and float ONNX-to-ONNX models without
+calibration data. Existing integer models retain their computation and dtypes;
+the feature does not implicitly quantize or dequantize them. It inserts
+``convert_model_load`` after LOAD and binds TUNE/BUILD to that converted model.
+Explicit bindings to another producer are preserved. Reapplying the feature or
+reloading an initializer does not duplicate stages or overwrite existing stage
+configuration.
+
+Options use the ``convert_model.`` prefix: ``input_format``, ``output_format``,
+``opset``, ``input_layouts``, ``output_layouts`` and ``optimize_layouts``.
+Without an explicit output format, the existing CONVERT consumer-driven format
+selection applies. Set ``output_format=onnx`` explicitly for layout rewriting.
+``opset`` applies to TFLite-to-ONNX conversion; it does not change an existing
+ONNX model's opset. Unsupported reverse conversion still fails.
+
+``convert_model``, ``quant_onnx`` and ``quant_tflite`` are alternative pipeline
+convenience features: select one per run. For conversion with ONNX quantization,
+use ``quant_onnx`` and its conversion options. For arbitrary combinations or
+ordering, configure the stages explicitly rather than enabling two wrappers.
+
+Portable internal-layout optimization
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Set ``optimize_layouts: true`` on CONVERT, or
+``convert_model.optimize_layouts=true`` / ``quant_onnx.optimize_layouts=true`` on
+the corresponding feature. It defaults to false. With ``quant_onnx``, optimization
+runs before quantization. It can also operate on an existing quantized ONNX model
+without adding quantization operations::
+
+    mlonmcu flow build MODEL --backend BACKEND -f convert_model \
+      -c convert_model.output_format=onnx convert_model.optimize_layouts=true
+
+The optimizer changes internal graph structure while preserving graph boundary
+names, shapes (including symbolic dimensions) and dtypes. It uses standard ONNX
+operators only and does not require another optimization package. Supported
+rewrites are:
+
+* Compose adjacent transposes and remove identity permutations.
+* Normalize single-use pointwise chains between transposes, such as
+  ``Transpose -> Relu -> Transpose``, and compose their permutations.
+* Absorb two-dimensional matrix transposes into ``Gemm.transA``/``transB``.
+* Fold constant weight transposes into initializer data, while retaining
+  overridable initializer inputs and shared/captured values.
+
+Standard ONNX convolution and pooling operators retain their required
+channel-first semantics. This is portable graph normalization, **not** export of
+a custom NHWC convolution operator. Axis-dependent operations such as Softmax,
+reductions and per-axis quantization are not commuted through transposes.
+Unsupported patterns remain unchanged; reductions in transpose count are not
+guaranteed for every model. No arithmetic reassociation is performed.
+
+For example, after a TFLite convolution is converted to ONNX, changing the model's
+external interface to NCHW can introduce inverse transposes next to the converter's
+NHWC adapters. Optimization removes those redundant conversions, keeping Conv in
+its standard NCHW form. This differs from merely relabeling tensor dimensions.
+
+ONNX validation runs before and after optimization, and intermediate shapes are
+reinferred. Per-variant metrics report ``Layout transposes before``, ``Layout
+transposes after`` and rewrite counters. Source artifacts remain unchanged.
+Internal-only optimization preserves the external validation/calibration
+interface. Explicit input/output boundary changes still require callers and
+reference comparisons to use the changed interface, as described above.
 
 Enabling stages with the Features API
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -462,8 +536,8 @@ Quantizer options use the ``quant_onnx.`` prefix: ``mode``, ``weight_type``,
 ``activation_type``, ``per_channel``, ``reduce_range``, ``op_types_to_quantize``,
 ``representative_data``, ``reuse_validation_inputs``, ``calibration_data_reader``,
 ``data_reader_args``, ``input_name_map``, ``quant_format``, and
-``calibration_method``. Conversion options ``opset``, ``input_layouts``, and
-``output_layouts`` use the same prefix. For dictionary options, quote the value::
+``calibration_method``. Conversion options ``opset``, ``input_layouts``, ``output_layouts`` and
+``optimize_layouts`` use the same prefix. For dictionary options, quote the value::
 
     -c 'quant_onnx.input_layouts={"input": ["NHWC", "NCHW"]}'
 
@@ -505,7 +579,7 @@ filtering out other formats. With ``quant_onnx``, TFLite models are converted an
 ONNX models pass through conversion before quantization. With ``quant_tflite``,
 TFLite models pass through conversion and ONNX models currently fail with an
 unsupported ONNX-to-TFLite conversion-path error. In a session with separate
-runs, each run may select its own feature. Enabling both quantization features
+runs, each run may select its own feature. Enabling multiple model-transform convenience features
 in one run raises a configuration error.
 
 When the source already has the target format, conversion preserves the model

@@ -292,7 +292,7 @@ class RunResult:
 class Run(Configurable):
     """A run is single model/backend/framework/target combination with a given set of features and configs."""
 
-    FEATURES = {"autotune", "target_optimized", "validate_new", "quant_onnx", "quant_tflite"}
+    FEATURES = {"autotune", "target_optimized", "validate_new", "convert_model", "quant_onnx", "quant_tflite"}
 
     export_optional = cfg(False, cast=str2bool, source="run_config")
     tune_enabled = cfg(False, cast=str2bool, source="run_config")
@@ -362,11 +362,16 @@ class Run(Configurable):
         if features is None:
             return []
         features = get_matching_features(features, FeatureType.RUN)
-        quantizers = {
-            feature.name for feature in features if feature.enabled and feature.name in ("quant_onnx", "quant_tflite")
+        model_transforms = {
+            feature.name
+            for feature in features
+            if feature.enabled and feature.name in ("convert_model", "quant_onnx", "quant_tflite")
         }
-        if len(quantizers) > 1:
-            raise ValueError("quant_onnx and quant_tflite are mutually exclusive; select one per run")
+        if len(model_transforms) > 1:
+            raise ValueError(
+                "convert_model, quant_onnx and quant_tflite are mutually exclusive; "
+                "select one model-transform feature per run or configure explicit stages"
+            )
         for feature in features:
             assert feature.name in self.FEATURES, f"Incompatible feature: {feature.name}"
             feature.used = True

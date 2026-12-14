@@ -2306,6 +2306,38 @@ class CFUWCA(FrameworkFeature, BackendFeature, PlatformFeature):
         return ret
 
 
+@register_feature("convert_model")
+class ConvertModel(RunFeature):
+    """Insert format/layout conversion without quantizing the model."""
+
+    input_format = cfg(None, cast=one_of(("onnx", "tflite")))
+    output_format = cfg(None, cast=one_of(("onnx", "tflite")))
+    opset = cfg(15, cast=int)
+    input_layouts = cfg({}, cast=str2dict)
+    output_layouts = cfg({}, cast=str2dict)
+    optimize_layouts = cfg(False, cast=str2bool)
+
+    def __init__(self, features=None, config=None):
+        super().__init__("convert_model", features=features, config=config)
+
+    def get_pipeline(self, pipeline):
+        if not self.enabled:
+            return pipeline
+        config = {
+            name: getattr(self, name)
+            for name in (
+                "input_format",
+                "output_format",
+                "opset",
+                "input_layouts",
+                "output_layouts",
+                "optimize_layouts",
+            )
+            if getattr(self, name) is not None
+        }
+        return configure_quant_pipeline(self.name, pipeline, config, None)
+
+
 @register_feature("quant_onnx")
 class QuantOnnx(RunFeature):
     """Insert ONNX conversion and quantization into a run's model pipeline."""
@@ -2326,6 +2358,7 @@ class QuantOnnx(RunFeature):
     opset = cfg(15, cast=int)
     input_layouts = cfg({}, cast=str2dict)
     output_layouts = cfg({}, cast=str2dict)
+    optimize_layouts = cfg(False, cast=str2bool)
 
     def __init__(self, features=None, config=None):
         super().__init__("quant_onnx", features=features, config=config)
@@ -2357,12 +2390,13 @@ class QuantOnnx(RunFeature):
             "opset": self.opset,
             "input_layouts": self.input_layouts,
             "output_layouts": self.output_layouts,
+            "optimize_layouts": self.optimize_layouts,
         }
         return configure_quant_pipeline(self.name, pipeline, convert_config, quant_config)
 
 
 def configure_quant_pipeline(name, pipeline, convert_config, quant_config):
-    """Insert a format-specific quantizer, preserving explicit downstream bindings."""
+    """Insert conversion and optionally quantization, preserving explicit bindings."""
     from copy import deepcopy
 
     result = deepcopy(pipeline)
@@ -2375,10 +2409,14 @@ def configure_quant_pipeline(name, pipeline, convert_config, quant_config):
             current = spec["id"]
             rewritten.append(spec)
             convert_id, quant_id = f"{name}_convert_{current}", f"{name}_{current}"
-            for stage_id, uses, source, config in (
-                (convert_id, "convert", current, convert_config),
-                (quant_id, "quantize", convert_id, quant_config),
-            ):
+            if quant_config is None:
+                chain = [(quant_id, "convert", current, convert_config)]
+            else:
+                chain = [
+                    (convert_id, "convert", current, convert_config),
+                    (quant_id, "quantize", convert_id, quant_config),
+                ]
+            for stage_id, uses, source, config in chain:
                 if stage_id in by_id:
                     existing = by_id[stage_id]
                     if existing["uses"] != uses or existing["inputs"].get("model") != f"{source}.model":

@@ -204,7 +204,13 @@ class BuildStage(Stage):
             metadata = dict(
                 input_shapes=None, output_shapes=None, input_types=None, output_types=None, params_path=None
             )
-            if run.model is not None and model.name.split(".", 1)[0] == run.model.name:
+            if (
+                run.model is not None
+                and run.pipeline.specs[model_source]["uses"] == "load"
+                and model.name.split(".", 1)[0] == run.model.name
+            ):
+                # Converted models may retain the source filename while changing
+                # layout/dtype. Let the backend inspect that actual artifact.
                 metadata = {name: getattr(run.model, name, None) for name in metadata}
             run.backend.load_model(model=model.path, **metadata)
             add_outputs(result, run.backend.generate_artifacts(), (records_source or model_source, name), name)

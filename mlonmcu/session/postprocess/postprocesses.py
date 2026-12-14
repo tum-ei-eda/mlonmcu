@@ -839,7 +839,9 @@ class AnalyseDumpPostprocess(RunPostprocess):
         content = dump_artifact[0].convert(ArtifactFormat.TEXT).content
         # GNU and LLVM objdump separate the address and encoding differently,
         # but both put a tab before the instruction mnemonic.
-        instruction = re.compile(r"^\s*[0-9a-fA-F]+:\s*[0-9a-fA-F ]+\t\s*(\S+)(?:\s+(.*))?$")
+        instruction = re.compile(
+            r"^\s*[0-9a-fA-F]+:[ \t]*(?:(?:[0-9a-fA-F]{2})+(?: +(?:[0-9a-fA-F]{2})+)* *)?\t\s*(\S+)(?:\s+(.*))?$"
+        )
         counts = {}
         total = 0
         for line in content.splitlines():

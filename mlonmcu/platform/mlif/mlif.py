@@ -120,6 +120,7 @@ class MlifPlatform(CompilePlatform, TargetPlatform):
     strip_strings = cfg(False, cast=str2bool)
     global_isel = cfg(None, cast=str2bool)
     llvm_tune = cfg(None)
+    llvm_unaligned_scalar_mem = cfg(False, cast=str2bool)  # RISC-V targets supporting unaligned scalar accesses
     llvm_post_misched = cfg(None, cast=lambda value: None if value is None else str2bool(value))
     extend_attrs = cfg(False, cast=str2bool)
     OPTIONAL = {"llvm.install_dir", "srecord.install_dir", "iree.install_dir", "cmake.exe"}
@@ -369,6 +370,8 @@ class MlifPlatform(CompilePlatform, TargetPlatform):
             assert llvm_dir.is_dir(), f"llvm.install_dir does not exist: {llvm_dir}"
             definitions["LLVM_DIR"] = llvm_dir
             compile_flags = []
+            if self.llvm_unaligned_scalar_mem:
+                compile_flags.append("-mno-scalar-strict-align")
             if self.llvm_tune:
                 compile_flags.append(f"-mtune={self.llvm_tune}")
             if self.llvm_post_misched is not None:

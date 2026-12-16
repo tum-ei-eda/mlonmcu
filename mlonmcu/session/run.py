@@ -1336,6 +1336,9 @@ class Run(Configurable):
             pre["Model"] = self.model.name
         if len(self.frontends) > 0:
             pre["Frontend"] = self.get_frontend_name()
+            for frontend in self.frontends:
+                if frontend.name == "polybench":
+                    pre["PolyBench Dataset"] = frontend.dataset.lower()
         if self.framework:
             pre["Framework"] = self.framework.name
         if self.backend:

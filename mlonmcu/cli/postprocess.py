@@ -25,7 +25,10 @@ from mlonmcu.session.postprocess.postprocess import RunPostprocess, SessionPostp
 # These columns are produced by Run.get_report().  A report is persisted as one
 # dataframe, so use the known boundaries to recreate the three report sections
 # expected by session postprocesses.
-PRE_COLUMNS = {"Session", "SourceRun", "Run", "Model", "Frontend", "Framework", "Backend", "Platform", "Target"}
+PRE_COLUMNS = {
+    "Session", "SourceRun", "Run", "Model", "Frontend", "PolyBench Dataset",
+    "Framework", "Backend", "Platform", "Target"
+}
 POST_COLUMNS = {"Features", "Config", "Postprocesses", "Stages", "Comment", "Failing", "Reason"}
 
 COREV_SUMMARY_COLUMNS = {

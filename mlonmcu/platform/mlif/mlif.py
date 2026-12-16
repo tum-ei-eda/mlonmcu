@@ -656,6 +656,9 @@ class MlifPlatform(CompilePlatform, TargetPlatform):
                 )
                 artifacts.append(artifact)
             artifacts.extend(self._selector_artifacts(data))
+        dataset = self.definitions.get("POLYBENCH_DATASET")
+        if dataset:
+            artifacts.append(Artifact("polybench_dataset.txt", content=dataset + "\n", fmt=ArtifactFormat.TEXT))
         metrics = self.get_metrics(elf_file)
         stdout_artifact = Artifact(
             "mlif_out.log", content=out, fmt=ArtifactFormat.TEXT

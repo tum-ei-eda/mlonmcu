@@ -105,7 +105,7 @@ def _validate(data):
                     if any(Path(name).is_absolute() or ".." in Path(name).parts for name in names):
                         raise RuntimeError(f"Cannot fork archive with non-relative members: {path}")
                 if item.get("sha256") is not None:
-                    if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != item["sha256"]:
+                    if not path.is_file() or checkpoint.file_digest(path) != item["sha256"]:
                         raise RuntimeError(f"Cannot fork: changed artifact {path}")
 
 

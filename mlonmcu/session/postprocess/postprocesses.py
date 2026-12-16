@@ -23,6 +23,8 @@ import ast
 import csv
 import json
 import tempfile
+import subprocess
+from contextlib import contextmanager
 from pathlib import Path
 from io import StringIO
 from collections import Counter, defaultdict
@@ -495,6 +497,20 @@ class Artifact2ColumnPostprocess(RunPostprocess):
         return []
 
 
+@contextmanager
+def _instruction_lines(artifact):
+    if artifact.path is None:
+        yield StringIO(artifact.content)
+    elif Path(artifact.path).suffix == ".zst":
+        with subprocess.Popen(["zstd", "-qdc", artifact.path], stdout=subprocess.PIPE, text=True) as process:
+            yield process.stdout
+            if process.wait():
+                raise RuntimeError("Could not decompress the ETISS instruction trace")
+    else:
+        with Path(artifact.path).open() as stream:
+            yield stream
+
+
 class AnalyseInstructionsPostprocess(RunPostprocess):
     """Counting specific types of instructions."""
 
@@ -512,11 +528,12 @@ class AnalyseInstructionsPostprocess(RunPostprocess):
     def post_run(self, report, artifacts):
         """Called at the end of a run."""
         ret_artifacts = []
-        log_artifact = lookup_artifacts(artifacts, flags=("log_instrs",), fmt=ArtifactFormat.TEXT, first_only=True)
-        assert len(log_artifact) == 1, "To use analyse_instructions process, please enable feature log_instrs."
+        log_artifact = lookup_artifacts(artifacts, flags=("log_instrs",), first_only=True)
+        if len(log_artifact) != 1:
+            raise ValueError("analyse_instructions requires -f log_instrs with mode full or compressed.")
         log_artifact = log_artifact[0]
         is_spike = "spike" in log_artifact.flags
-        is_etiss = "etiss_pulpino" in log_artifact.flags or "etiss" in log_artifact.flags
+        is_etiss = any(flag.startswith("etiss") for flag in log_artifact.flags)
         is_ovpsim = "ovpsim" in log_artifact.flags or "corev_ovpsim" in log_artifact.flags
         is_riscv = is_spike or is_etiss or is_ovpsim
         if is_spike:
@@ -526,72 +543,26 @@ class AnalyseInstructionsPostprocess(RunPostprocess):
             if self.sequences:
                 names = re.compile(r"core\s+\d+:\s0x[0-9abcdef]+\s\(0x[0-9abcdef]+\)\s([\w.]+).*").findall(content)
         elif is_etiss:
-
-            # TODO: generalize
-            def transform_df(df):
-                df["pc"] = df["pc"].apply(lambda x: int(x, 0))
-                df["pc"] = pd.to_numeric(df["pc"])
-                # TODO: normalize instr names
-                df[["instr", "rest"]] = df["rest"].str.split(" # ", n=1, expand=True)
-                df["instr"] = df["instr"].apply(lambda x: x.strip())
-                df["instr"] = df["instr"].astype("category")
-                df[["bytecode", "operands"]] = df["rest"].str.split(" ", n=1, expand=True)
-
-                def detect_size(bytecode):
-                    if bytecode[:2] == "0x":
-                        return len(bytecode[2:]) / 2
-                    elif bytecode[:2] == "0b":
-                        return len(bytecode[2:]) / 8
-                    else:
-                        assert len(set(bytecode)) == 2
-                        return len(bytecode) / 8
-
-                df["size"] = df["bytecode"].apply(detect_size)
-                df["bytecode"] = df["bytecode"].apply(
-                    lambda x: int(x, 16) if "0x" in x else (int(x, 2) if "0b" in x else int(x, 2))
-                )
-                df["bytecode"] = pd.to_numeric(df["bytecode"])
-                df.drop(columns=["rest"], inplace=True)
-                return df
-
-            def process_df(df):
-                encodings = None
-                names = None
-                if self.groups:
-                    # encodings = re.compile(r"0x[0-9abcdef]+:\s\w+\s#\s([0-9a-fx]+)\s.*").findall(content)
-                    # encodings = [f"{enc}" for enc in encodings]
-                    encodings = [bin(enc) for enc in df["bytecode"].values]
-                if self.sequences:
-                    # names = re.compile(r"0x[0-9abcdef]+:\s(\w+)\s#\s[0-9a-fx]+\s.*").findall(content)
-                    names = list(df["instr"].values)
-                return encodings, names
-
-            log_artifact.uncache()
-            encodings = None
-            names = None
-            if self.groups:
-                encodings = []
-            if self.sequences:
-                names = []
-            with pd.read_csv(
-                log_artifact.path, sep=":", names=["pc", "rest"], chunksize=2**22
-            ) as reader:  # TODO: expose chunksize
-                for chunk in reader:
-                    df = transform_df(chunk)
-
-                    encodings_, names_ = process_df(df)
-                    # input(">")
-
-                    encodings = encodings_
-                    names += names_
-            # df = None
-            # content = log_artifact.content
-            # if self.groups:
-            #     encodings = re.compile(r"0x[0-9abcdef]+:\s\w+\s#\s([0-9a-fx]+)\s.*").findall(content)
-            #     encodings = [f"0b{enc}" for enc in encodings]
-            #     # encodings = [f"{enc}" for enc in encodings]
-            # if self.sequences:
-            #     names = re.compile(r"0x[0-9abcdef]+:\s(\w+)\s#\s[0-9a-fx]+\s.*").findall(content)
+            # One pass over file-backed logs, with only the distinct keys and a short rolling window.
+            encodings = Counter()
+            names = Counter()
+            window = []
+            sequence_counts = [Counter() for _ in range(self.seq_depth)]
+            with _instruction_lines(log_artifact) as stream:
+                for line in stream:
+                    asm, sep, detail = line.partition(" # ")
+                    if not sep:
+                        raise ValueError("Invalid PrintInstruction record")
+                    if self.groups:
+                        code = detail.split(None, 1)[0]
+                        encodings[code if code.startswith(("0b", "0x")) else "0b" + code] += 1
+                    if self.sequences or self.corev:
+                        mnemonic = asm.split(":", 1)[1].strip()
+                        names[mnemonic] += 1
+                        if self.sequences:
+                            window = (window + [mnemonic])[-self.seq_depth:]
+                            for n in range(1, len(window) + 1):
+                                sequence_counts[n - 1][";".join(window[-n:])] += 1
         elif is_ovpsim:
             content = log_artifact.content
             if self.groups:
@@ -607,6 +578,10 @@ class AnalyseInstructionsPostprocess(RunPostprocess):
             raise RuntimeError("Uable to determine the used target.")
 
         def _helper(x, top=100):
+            if isinstance(x, Counter):
+                total = sum(x.values())
+                counts = dict(x.most_common(top))
+                return counts, {k: v / total for k, v in counts.items()}
             counts = pd.Series(x).value_counts()
             probs = counts / len(x)
             return dict(counts.head(top)), dict(probs.head(top))
@@ -691,7 +666,12 @@ class AnalyseInstructionsPostprocess(RunPostprocess):
                     return f"{rvc_mapping[combined]} (Compressed)"
                 return major
 
-            majors = list(map(_extract_major_opcode, encodings))
+            if is_etiss:
+                majors = Counter()
+                for code, count in encodings.items():
+                    majors[_extract_major_opcode(code)] += count
+            else:
+                majors = list(map(_extract_major_opcode, encodings))
             major_counts, major_probs = _helper(majors, top=self.top)
             majors_csv = _gen_csv("Major", major_counts, major_probs)
             artifact = Artifact("analyse_instructions_majors.csv", content=majors_csv, fmt=ArtifactFormat.TEXT)
@@ -713,7 +693,7 @@ class AnalyseInstructionsPostprocess(RunPostprocess):
                 return ret
 
             for length in range(1, max_len + 1):
-                names_ = _get_sublists(names, length)
+                names_ = sequence_counts[length - 1] if is_etiss else _get_sublists(names, length)
                 counts, probs = _helper(names_, top=self.top)
                 sequence_csv = _gen_csv("Sequence", counts, probs)
                 artifact = Artifact(
@@ -735,7 +715,12 @@ class AnalyseInstructionsPostprocess(RunPostprocess):
                     name = name.replace("_", ".")
                 return corev.INSTRUCTION_SET.get(corev.ALIASES.get(name, name), "XCV?")
 
-            names_ = list(map(apply_mapping, names))
+            if is_etiss:
+                names_ = Counter()
+                for name, count in names.items():
+                    names_[apply_mapping(name)] += count
+            else:
+                names_ = list(map(apply_mapping, names))
             cv_ext_counts, cv_ext_probs = _helper(names_, top=self.top)
             corev_csv = _gen_csv("Set", cv_ext_counts, cv_ext_probs)
             artifact = Artifact("analyse_instructions_corev.csv", content=corev_csv, fmt=ArtifactFormat.TEXT)

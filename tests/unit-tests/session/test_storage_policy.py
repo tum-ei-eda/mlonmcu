@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Checkpoint ordering, scratch ownership, and persistent diagnostics."""
+"""Checkpoint ordering, scratch ownership, persistent diagnostics and streamed ETISS traces."""
 
 import json
 from pathlib import Path
+import shutil
+import subprocess
+import sys
 
 import pytest
 
@@ -10,6 +13,8 @@ from mlonmcu.artifact import Artifact, ArtifactFormat
 from mlonmcu.platform.mlif.mlif import MlifPlatform
 from mlonmcu.session import checkpoint
 from mlonmcu.session.run import Run, RunStage
+from mlonmcu.setup.utils import execute
+from mlonmcu.target.riscv.etiss_trace import InstructionTrace
 
 
 def compile_run(tmp_path, **options):
@@ -82,6 +87,60 @@ def test_selector_artifacts_survive_cleanup(tmp_path):
     platform.cleanup_build_dir(run.dir, [a.path for a in artifacts])
     assert not platform.build_dir.exists()
     assert [json.loads(a.path.read_text())["unit"] for a in artifacts] == [0, 1]
+
+
+def line(pc, marker=False):
+    return f"0x{pc:016x}: ".encode() + (
+        b"csrrs # 11000000001000000010010101110011 [rd=10 | rs1=0 | csr=3074]\n"
+        if marker
+        else b"add # 00000000000000000000000000110011 []\n"
+    )
+
+
+@pytest.mark.parametrize("mode,keep", [("histogram", False), ("full", True), ("compressed", True)])
+def test_pipe_counts_and_optional_retention(tmp_path, mode, keep):
+    if mode == "compressed" and not shutil.which("zstd"):
+        pytest.skip("zstd executable required")
+    records = [line(4, True)] * 4 + [line(8)] * 4 + [line(4, True)] * 4
+    with InstructionTrace("etiss", mode, "run", keep, tmp_path) as trace:
+        assert trace.consume(b"diagnostic\n") is False
+        for record in records:
+            assert trace.consume(record) is True
+        artifacts = trace.finish("# Run Instructions: 5\n")
+    data = json.loads(artifacts[0].content)
+    assert data == dict(scope="run", instructions=5, program_events=12, pc_hits={"0x4": 1, "0x8": 4})
+    if keep:
+        path = artifacts[1].path
+        assert artifacts[1].fmt == ArtifactFormat.PATH
+        content = path.read_bytes() if mode == "full" else subprocess.check_output(["zstd", "-dc", path])
+        assert content == b"".join(records)
+    else:
+        assert len(artifacts) == 1 and not list(tmp_path.iterdir())
+
+
+def test_mismatched_counters_not_published(tmp_path):
+    with pytest.raises(ValueError, match="run interval"):
+        with InstructionTrace("etiss", "full", "run", True, tmp_path) as trace:
+            for _ in range(8):
+                trace.consume(line(4, True))
+            trace.finish("# Run Instructions: 7\n")
+    assert not list(tmp_path.iterdir())
+
+
+def test_no_trace_in_captured_output(tmp_path):
+    with InstructionTrace("etiss", "histogram", "program", False, tmp_path) as trace:
+        payload = b"x" * 100000
+        code = f"import sys; out=sys.stdout.buffer; out.write({line(8)!r} * 20000); out.write(sys.stdin.buffer.read())"
+        out = execute(sys.executable, "-c", code, stdin_data=payload, encoding=None, consume_line=trace.consume)
+        assert out == payload and trace.events == 20000
+        assert trace.consume(b"prefix" + line(8)) == b"prefix"
+
+
+def test_file_hash_is_streamed(tmp_path, monkeypatch):
+    path = tmp_path / "trace"
+    path.write_bytes(b"abc")
+    monkeypatch.setattr(Path, "read_bytes", lambda self: pytest.fail("whole-file read"))
+    assert checkpoint.file_digest(path) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
 
 
 def test_cleanup_after_failure_to_publish_keeps_scratch(tmp_path, monkeypatch):

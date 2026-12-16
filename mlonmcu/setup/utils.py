@@ -20,6 +20,7 @@ import os
 import signal
 import sys
 import multiprocessing
+from contextlib import ExitStack
 import subprocess
 import tarfile
 import zipfile
@@ -199,6 +200,7 @@ def execute(
     err_func: Callable = logger.error,
     encoding: Optional[str] = "utf-8",
     stdin_data: Optional[bytes] = None,
+    consume_line: Optional[Callable] = None,
     prefix: str = "",
     **kwargs,
 ) -> str:
@@ -222,6 +224,9 @@ def execute(
         Used encoding for the stdout.
     stdin_data: bytes, optional
         Send this to the stdin of the process.
+    consume_line: Callable, optional
+        Receive each raw output line before decoding. Return True to consume it,
+        bytes to replace it, or False to retain it unchanged.
     kwargs: dict
         Arbitrary keyword arguments passed through to the subprocess.
 
@@ -247,29 +252,32 @@ def execute(
         return x
 
     out_str = ""
-    if live:
-        with subprocess.Popen(
-            args,
-            **kwargs,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-        ) as process:
+    if live or consume_line is not None:
+        with ExitStack() as stack:
+            if stdin_data is not None:
+                # The child can produce a large trace before reading its inputs. Avoid a pipe deadlock.
+                source = stack.enter_context(tempfile.TemporaryFile())
+                source.write(stdin_data)
+                source.seek(0)
+                kwargs["stdin"] = source
+            process = stack.enter_context(
+                subprocess.Popen(args, **kwargs, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            )
             try:
-                if stdin_data:
-                    raise RuntimeError("stdin_data only supported if live=False")
-                    # not working...
-                    # process.stdin.write(stdin_data)
+                output = []
                 for line in process.stdout:
-                    if encoding:
-                        line = line.decode(encoding, errors="replace")
-                        new_line = prefix + line
-                    else:
-                        new_line = line
-                    out_str = out_str + new_line
-                    print_func(new_line.replace("\n", ""))
-                exit_code = None
-                while exit_code is None:
-                    exit_code = process.poll()
+                    if consume_line is not None:
+                        result = consume_line(line)
+                        if result is True:
+                            continue
+                        if isinstance(result, bytes):
+                            line = result
+                    new_line = prefix + line.decode(encoding, errors="replace") if encoding else line
+                    output.append(new_line)
+                    if live:
+                        print_func(new_line.rstrip("\n" if encoding else b"\n"))
+                out_str = ("" if encoding else b"").join(output)
+                exit_code = process.wait()
                 if exit_code == -signal.SIGINT:
                     raise KeyboardInterrupt
                 if handle_exit is not None:
@@ -277,6 +285,8 @@ def execute(
                     if encoding is None:
                         out_str_ = out_str_.decode("utf-8", errors="ignore")
                     exit_code = handle_exit(exit_code, out=out_str_)
+                if exit_code != 0 and not live:
+                    err_func(out_str)
                 assert exit_code == 0, "The process returned an non-zero exit code {}! (CMD: `{}`)".format(
                     exit_code, " ".join(list(map(args_helper, args)))
                 )

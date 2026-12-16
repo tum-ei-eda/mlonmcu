@@ -1136,6 +1136,9 @@ class LogInstructions(TargetFeature):
     """Enable logging of the executed instructions of a simulator-based target."""
 
     to_file = cfg(False, cast=lambda value: str2bool(value, allow_none=True))
+    mode = cfg("full", cast=one_of(("full", "compressed", "histogram")))
+    keep_trace = cfg(None, cast=str2bool)
+    scope = cfg(None, cast=one_of(("program", "run")))
     etiss_experimental_print_to_file = optional(
         "etiss.experimental_print_to_file", cast=lambda value: str2bool(value, allow_none=True)
     )
@@ -1178,14 +1181,16 @@ class LogInstructions(TargetFeature):
                 extra_args_new.append(f"--log={log_file}")
             config.update({f"{target}.extra_args": extra_args_new})
         elif target in ["etiss_pulpino", "etiss", "etiss_rv32", "etiss_rv64", "etiss_perf"]:
-            plugins_new = config.get("plugins", [])
-            plugins_new.append("PrintInstruction")
-            config.update({f"{target}.plugins": plugins_new})
-            if self.etiss_experimental_print_to_file:
-                extra_bool_config_new = config.get("extra_bool_config", {})
-                if self.to_file:
-                    extra_bool_config_new["plugin.printinstruction.print_to_file"] = True
-                config.update({f"{target}.extra_bool_config": extra_bool_config_new})
+            plugins = str2list(config.get(f"{target}.plugins", []))
+            config[f"{target}.plugins"] = list(dict.fromkeys([*plugins, "PrintInstruction"]))
+            mode = self.mode
+            if self.keep_trace is False:
+                mode = "histogram"
+            config[f"{target}.instruction_log"] = mode
+            config[f"{target}.instruction_scope"] = self.scope or ("run" if mode == "histogram" else "program")
+            config[f"{target}.keep_instruction_trace"] = (
+                self.keep_trace if self.keep_trace is not None else mode != "histogram"
+            )
         elif target in ["ovpsim", "corev_ovpsim"]:
             extra_args_new = config.get("extra_args", [])
             extra_args_new.append("--trace")
@@ -1227,32 +1232,16 @@ class LogInstructions(TargetFeature):
             "gvsoc_pulp",
             "vicuna2",
         ], f"Unsupported feature '{self.name}' for target '{target}'"
+        if target.startswith("etiss"):
+            # EtissTarget filters the pipe before stdout is buffered.
+            return None, None
         if self.enabled:
             if not target == "gvsoc_pulp":
 
                 def log_instrs_callback(stdout, metrics, artifacts, directory=None):
                     """Callback which parses the targets output and updates the generated metrics and artifacts."""
-                    new_lines = []
                     if self.to_file:
-                        if target in ["etiss_pulpino", "etiss", "etiss_rv32", "etiss_rv64", "etiss_perf"]:
-                            if self.etiss_experimental_print_to_file:
-                                log_file = Path(directory) / "instr_trace.csv"
-                                with open(log_file, "r") as f:
-                                    content = f.read()
-                            else:
-                                # TODO: update stdout and remove log_instrs lines
-                                instrs = []
-                                for line in stdout.split("\n"):
-                                    if target in ["etiss_pulpino", "etiss", "etiss_rv32", "etiss_rv64", "etiss_perf"]:
-                                        expr = re.compile(r"0x[a-fA-F0-9]+: .* \[.*\]")
-                                    match = expr.match(line)
-                                    if match is not None:
-                                        instrs.append(line)
-                                    else:
-                                        new_lines.append(line)
-                                content = "\n".join(instrs)
-                                stdout = "\n".join(new_lines)
-                        elif target == "vicuna2":
+                        if target == "vicuna2":
                             log_file = Path(directory) / "log_instrs.csv"
                             with open(log_file, "r") as f:
                                 content = f.read()

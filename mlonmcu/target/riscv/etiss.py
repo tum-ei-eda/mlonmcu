@@ -19,6 +19,7 @@
 """MLonMCU ETISS/Pulpino Target definitions"""
 
 import os
+from contextlib import nullcontext
 import re
 import csv
 import json
@@ -34,6 +35,7 @@ from mlonmcu.target.common import cli
 from mlonmcu.target.metrics import Metrics
 from mlonmcu.target.bench import add_bench_metrics
 
+from .etiss_trace import InstructionTrace
 from .riscv_vext_target import RVVTarget
 
 logger = get_logger()
@@ -136,6 +138,10 @@ class EtissTarget(RVVTarget):
     use_run_helper = cfg(True, cast=str2bool)
     exit_on_loop = cfg(False, cast=str2bool)
     log_pc = cfg(False, cast=str2bool)
+    instruction_log = cfg(None)
+    instruction_scope = cfg("program")
+    keep_instruction_trace = cfg(False, cast=str2bool)
+    trace_directory = None
     log_level = cfg(None, cast=lambda value: int(value) if isinstance(value, str) else value)
     enable_semihosting = cfg(True, cast=str2bool)
     output_path_prefix = cfg("")
@@ -566,16 +572,19 @@ class EtissTarget(RVVTarget):
 
         artifacts = []
 
-        if self.print_outputs:
-            out_, artifacts_ = self.exec(elf, *args, cwd=directory, live=True, handle_exit=_handle_exit)
-            out += out_
-            artifacts += artifacts_
-        else:
-            out_, artifacts_ = self.exec(
-                elf, *args, cwd=directory, live=False, print_func=lambda *args, **kwargs: None, handle_exit=_handle_exit
+        trace = None
+        if self.instruction_log:
+            trace = InstructionTrace(
+                self.name, self.instruction_log, self.instruction_scope, self.keep_instruction_trace,
+                self.trace_directory or Path(elf).parent,
             )
-            out += out_
-            artifacts += artifacts_
+        with trace or nullcontext():
+            opts = {"consume_line": trace.consume} if trace else {}
+            out, artifacts = self.exec(
+                elf, *args, cwd=directory, live=self.print_outputs, handle_exit=_handle_exit, **opts
+            )
+            if trace:
+                artifacts.extend(trace.finish(out))
         # TODO: get exit code
         exit_code = 0
         metrics = Metrics()

@@ -12,6 +12,7 @@ import pytest
 from mlonmcu.artifact import Artifact, ArtifactFormat
 from mlonmcu.platform.mlif.mlif import MlifPlatform
 from mlonmcu.session import checkpoint
+from mlonmcu.session.postprocess import corev_dynamic
 from mlonmcu.session.run import Run, RunStage
 from mlonmcu.setup.utils import execute
 from mlonmcu.target.riscv.etiss_trace import InstructionTrace
@@ -141,6 +142,21 @@ def test_file_hash_is_streamed(tmp_path, monkeypatch):
     path.write_bytes(b"abc")
     monkeypatch.setattr(Path, "read_bytes", lambda self: pytest.fail("whole-file read"))
     assert checkpoint.file_digest(path) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+
+def test_dynamic_coverage_and_weighting():
+    dump = " 4: 00000013\tnop\n 8: 0000000b\tseal5.cv.lw a1, (a2), -4\n c: 0000000b\tcv.mac a1, a2, a3\n"
+    data = corev_dynamic.profile(dump, {"pc_hits": {"0x4": 2, "0x8": 3}, "instructions": 5, "scope": "run"})
+    assert data["executed"] == {"cv.lw_ri_inc": 3}
+    zero = corev_dynamic.profile(dump, {"pc_hits": {"0x4": 10}, "instructions": 10, "scope": "run"})
+    result = corev_dynamic.summarize([data, zero])
+    assert result["Dynamic Share"] == 3 / 15
+    assert result["Effective Form Coverage"] == 1 / 2
+    assert result["Effective Site Coverage"] == 1 / 4
+    assert result["Catalog Coverage"] == 1 / 320
+    assert result["Common Coverage"] == 1 / 311
+    with pytest.raises(ValueError, match="missing"):
+        corev_dynamic.profile(dump, {"pc_hits": {"0x10": 3}, "instructions": 3, "scope": "run"})
 
 
 def test_cleanup_after_failure_to_publish_keeps_scratch(tmp_path, monkeypatch):

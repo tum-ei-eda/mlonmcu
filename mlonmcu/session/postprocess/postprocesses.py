@@ -38,7 +38,7 @@ from mlonmcu.logging import get_logger
 from mlonmcu.setup import utils
 
 from .postprocess import SessionPostprocess, RunPostprocess
-from . import corev
+from . import corev, corev_dynamic
 from .vivado import parse_vivado_artifacts
 from .validate_metrics import parse_validate_metrics, parse_classify_metrics
 from .calc_lib_mem_footprints import (
@@ -872,6 +872,15 @@ class AnalyseCoreVCountsPostprocess(RunPostprocess):
 
         lines = content.split("\n")
 
+        histograms = lookup_artifacts(artifacts, name="etiss_pc_counts.json")
+        if histograms:
+            dump = lookup_artifacts(artifacts, name="generic_mlonmcu.dump")
+            if len(dump) != 1 or len(histograms) != 1:
+                raise ValueError("Expected one linked disassembly and one matching ETISS histogram")
+            ret_artifacts.extend(corev_dynamic.run_artifacts(
+                report, dump[0].content, histograms[0].content, self.to_file, self.to_df
+            ))
+
         cv_ext_totals = {ext: len(names) for ext, names in corev.EXTENSIONS.items()}
         cv_ext_counts = dict.fromkeys([*corev.EXTENSIONS, "Unknown"], 0)
         used_insns = {ext: set() for ext in cv_ext_counts}
@@ -1000,6 +1009,10 @@ class AggregateCoreVCountsPostprocess(SessionPostprocess):
         runs_dir = Path(labels[0].path).parent / "runs"
         counts = Counter()
         by_frontend = defaultdict(Counter)
+        dynamic = defaultdict(list)
+        datasets = report.pre_df.get("PolyBench Dataset")
+        if datasets is not None:
+            datasets = datasets.fillna("").groupby(report.pre_df["Run"]).first()
         frontends = None
         if "Frontend" in report.pre_df:
             # Runs with multiple frontends form one group so their counts remain additive.
@@ -1022,6 +1035,14 @@ class AggregateCoreVCountsPostprocess(SessionPostprocess):
             # additional links or historical copies of the same CSV.
             roots = [run_dir, *run_dir.glob("stages/*")]
             dirs = [directory for root in roots for directory in (root, *root.glob("sub/*"))]
+            for directory in dirs:
+                profile = directory / "dynamic_corev.json"
+                if profile.is_file():
+                    data = json.loads(profile.read_text())
+                    dataset = str(datasets.at[run_id]) if datasets is not None else ""
+                    dynamic[data["scope"], "Total", ""].append(data)
+                    if frontends is not None:
+                        dynamic[data["scope"], run_frontends.at[run_id], dataset].append(data)
             inputs = [directory / "cv_counts.csv" for directory in dirs if (directory / "cv_counts.csv").is_file()]
             if not inputs:
                 raise ValueError(f"No CORE-V counts for run {run_id}. Run analyse_dump and analyse_corev_counts first.")
@@ -1037,13 +1058,16 @@ class AggregateCoreVCountsPostprocess(SessionPostprocess):
                 by_frontend[run_frontends.at[run_id]].update(run_counts)
 
         metrics, global_rows = self._summarize(counts)
-        outputs = []
+        outputs = corev_dynamic.session_artifacts(dynamic) if self.to_file else []
         if self.to_df:
             for name, value in metrics.items():
                 report.post_df[f"Global{name}"] = json.dumps(value)
         if self.to_file:
             instructions, global_extensions = self._tables(metrics, global_rows)
-            for name, table in (("global_cv_counts.csv", instructions), ("global_cv_ext_counts.csv", global_extensions)):
+            for name, table in (
+                ("global_cv_counts.csv", instructions),
+                ("global_cv_ext_counts.csv", global_extensions),
+            ):
                 outputs.append(Artifact(name, content=table.to_csv(index=False), fmt=ArtifactFormat.TEXT))
 
         group_metrics = defaultdict(dict)

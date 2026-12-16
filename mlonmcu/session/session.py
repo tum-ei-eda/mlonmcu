@@ -56,6 +56,8 @@ class Session(Configurable):
     report_fmt = cfg("csv", cast=str)
     executor = cfg("thread_pool", cast=str)
     use_init_stage = cfg(False, cast=str2bool)
+    cleanup = cfg(False, cast=str2bool)
+    keep_failed = cfg(True, cast=str2bool)
     cleanup_runs = cfg(False, cast=str2bool)
     ccache_cleanup = cfg(False, cast=str2bool)
     shuffle = cfg(False, cast=str2bool)
@@ -232,6 +234,13 @@ class Session(Configurable):
 
         assert len(self.runs) > 0, "List of runs is empty"
         self.enumerate_runs(initialize=False)
+        # Keep the policy with the run, including initializers sent to workers.
+        for run in self.runs:
+            if self.cleanup and isinstance(run, (Run, RunInitializer)):
+                if run.config is None:
+                    run.config = {}
+                run.config.setdefault("session.cleanup", True)
+                run.config.setdefault("session.keep_failed", self.keep_failed)
         if not getattr(self, "recovering", False):
             self._save_manifest(until, "running")
         if not self.needs_initializer:

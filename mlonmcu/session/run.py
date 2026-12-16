@@ -372,6 +372,7 @@ class Run(Configurable):
         self.config_tracker = None
         if not archived:
             self.config_tracker = ConfigTracker(self.config)
+            self.config_tracker.track_all(set(self.config) & {"session.cleanup", "session.keep_failed"})
         self.run_config = filter_config(
             self.config, "run", self.DEFAULTS, self.OPTIONAL, self.REQUIRED, config_tracker=self.config_tracker
         )
@@ -581,6 +582,10 @@ class Run(Configurable):
         )
         component_config = self.config.copy()  # TODOL get rid of this
         component = component_cls(features=self.features, config=component_config)
+        if self.config_tracker and hasattr(component, "name") and isinstance(getattr(component, "config", None), dict):
+            self.config_tracker.track_all(
+                {f"{component.name}.{key}" for key in component.config} & self.config_tracker.names
+            )
         if isinstance(component, Platform) and context is not None:
             component.set_context(workspace=context.environment.home)
         return component
@@ -994,6 +999,7 @@ class Run(Configurable):
                 write(self, "running")
                 result = self._execute_stage(stage)
                 write(self, "complete")
+                self._cleanup_scratch(stage)
                 return result
             except Exception as exc:
                 self.invalidate_from(stage)
@@ -1003,9 +1009,36 @@ class Run(Configurable):
                 from .checkpoint import write
 
                 write(self, "failed")
+                self._cleanup_scratch(stage, failed=True)
                 raise
             finally:
                 self.unlock()
+
+    def _cleanup_scratch(self, stage, failed=False):
+        """Only reclaim private scratch after the checkpoint has been published."""
+        try:
+            if not getattr(self, "checkpoint_enabled", False) or self.dir is None:
+                return
+            if self.pipeline.specs[stage]["uses"] != "compile":
+                return
+            if not str2bool(self.config.get("session.cleanup", False)):
+                return
+            if failed and str2bool(self.config.get("session.keep_failed", True)):
+                return
+            platform = self.compile_platform
+            if not hasattr(platform, "cleanup_build_dir"):
+                return
+            paths = [
+                artifact.path
+                for variants in self.artifacts_per_stage.values()
+                for items in variants.values()
+                for artifact in items
+                if artifact.path is not None
+            ]
+            platform.cleanup_build_dir(self.dir, paths)
+        except Exception:
+            # Cleanup must never invalidate a committed stage or hide a compile error.
+            logger.warning("Could not clean compile scratch in %s", self.dir, exc_info=True)
 
     def execute_custom_stage(self, stage):
         """Compatibility alias for the common stage engine."""

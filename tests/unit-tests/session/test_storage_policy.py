@@ -128,6 +128,24 @@ def test_mismatched_counters_not_published(tmp_path):
     assert not list(tmp_path.iterdir())
 
 
+def test_failed_validation_then_successful_run(tmp_path):
+    with InstructionTrace("etiss", "histogram", "run", False, tmp_path) as trace:
+        for markers, code in [(6, 18), (8, 0)]:
+            for record in [line(4, True)] * 4 + [line(8)] + [line(4, True)] * (markers - 4):
+                trace.consume(record)
+            trace.finish_program(f"# Run Instructions: 2\nMLONMCU EXIT: {code}\n")
+        assert json.loads(trace.finish("")[0].content)["pc_hits"] == {"0x4": 2, "0x8": 2}
+
+
+@pytest.mark.parametrize("count,exit_code", [(1, 0), (2, 18)])
+def test_reject_invalid_six_marker_run(tmp_path, count, exit_code):
+    with InstructionTrace("etiss", "histogram", "run", False, tmp_path) as trace:
+        for _ in range(6):
+            trace.consume(line(4, True))
+        with pytest.raises(ValueError, match="run interval"):
+            trace.finish(f"# Run Instructions: {count}\nMLONMCU EXIT: {exit_code}\n")
+
+
 def test_no_trace_in_captured_output(tmp_path):
     with InstructionTrace("etiss", "histogram", "program", False, tmp_path) as trace:
         payload = b"x" * 100000

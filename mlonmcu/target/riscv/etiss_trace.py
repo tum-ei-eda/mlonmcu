@@ -20,6 +20,7 @@ class InstructionTrace:
         self.hits = Counter()
         self.events = 0
         self.markers = 0
+        self.run_events = 0
         self.path = None
         self.temporary = None
         self.stream = None
@@ -63,25 +64,36 @@ class InstructionTrace:
         if self.scope == "run":
             # The generic MLIF harness reads instret for total, init, run and deinit.
             # Count (start, stop] between reads four and five, including the stop read.
-            in_run = self.markers % 8 == 4
+            in_run = self.markers == 4
             if b"csr=3074]" in line or b" # 11000000001000000010" in line:
                 self.markers += 1
             if not in_run:
                 return prefix or True
+            self.run_events += 1
         self.hits[pc] += 1
         return prefix or True
 
+    def finish_program(self, out):
+        if self.scope != "run":
+            return
+        expected = re.findall(r"^# Run Instructions: (\d+)\s*$", out, re.MULTILINE)
+        # MLIF jumps from run/check to total cleanup on failure, skipping both deinit reads.
+        early_exit = re.search(r"^MLONMCU EXIT: -?[1-9]\d*\s*$", out, re.MULTILINE)
+        complete = self.markers == 8 or (self.markers == 6 and early_exit)
+        if not complete or expected != [str(self.run_events)]:
+            raise ValueError(
+                f"ETISS trace does not match the MLIF run interval: {self.markers} instret reads, "
+                f"{self.run_events} events, reported {expected}. For other harnesses use log_instrs.scope=program."
+            )
+        self.markers = 0
+        self.run_events = 0
+
     def finish(self, out):
+        if self.markers:
+            self.finish_program(out)
         count = sum(self.hits.values())
         if not count:
             raise ValueError("No ETISS instructions captured in the selected scope")
-        if self.scope == "run":
-            expected = re.findall(r"^# Run Instructions: (\d+)\s*$", out, re.MULTILINE)
-            if self.markers != 8 * len(expected) or sum(map(int, expected)) != count:
-                raise ValueError(
-                    f"ETISS trace does not match the MLIF run interval: {self.markers} instret reads, "
-                    f"{count} events, reported {expected}. For other harnesses use log_instrs.scope=program."
-                )
         data = {
             "scope": self.scope,
             "instructions": count,

@@ -568,6 +568,8 @@ class EtissTarget(RVVTarget):
                 temp = code
             if handle_exit is not None:
                 temp = handle_exit(temp, out=out)
+            if trace and temp == 0:
+                trace.finish_program(out)
             return temp
 
         artifacts = []

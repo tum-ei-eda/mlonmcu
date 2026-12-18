@@ -49,3 +49,51 @@ def test_workspace_venv_detection_uses_prefix(tmp_path, monkeypatch, already_act
         assert executable == str(workspace / "bin" / "python")
         assert argv == [executable, "-m", "mlonmcu.cli.main", "flow", "--help"]
         assert env["MLONMCU_VENV_REEXEC"] == "1"
+
+
+def test_setup_install_prefers_workspace_venv(tmp_path, monkeypatch):
+    from mlonmcu.cli import setup
+
+    venv = tmp_path / ".venv"
+    python = venv / "bin" / "python"
+    python.parent.mkdir(parents=True)
+    python.symlink_to(sys.executable)
+    run = Mock()
+    monkeypatch.setattr(setup.subprocess, "run", run)
+    setup.install_requirements(SimpleNamespace(home=tmp_path, python=SimpleNamespace(venv=venv)))
+    run.assert_called_once_with(
+        [str(python), "-m", "pip", "install", "-r", str(tmp_path / "requirements_addition.txt")], check=True
+    )
+
+
+@pytest.mark.parametrize(
+    "active,tty,answer,force,allowed",
+    [
+        (True, True, "YES", False, True),
+        (True, True, "y", False, True),
+        (True, True, "", False, False),
+        (True, True, "no", False, False),
+        (True, False, None, False, False),
+        (True, False, None, True, True),
+        (False, False, None, True, False),
+    ],
+)
+def test_setup_install_custom_venv(tmp_path, monkeypatch, active, tty, answer, force, allowed):
+    from mlonmcu.cli import setup
+
+    env = SimpleNamespace(home=tmp_path, python=SimpleNamespace(venv=tmp_path / "missing"))
+    monkeypatch.setattr(setup, "in_virtualenv", lambda: active)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: tty)
+    if answer is not None:
+        monkeypatch.setattr("builtins.input", lambda prompt: answer)
+    run = Mock()
+    monkeypatch.setattr(setup.subprocess, "run", run)
+    if allowed:
+        setup.install_requirements(env, force)
+        run.assert_called_once_with(
+            [sys.executable, "-m", "pip", "install", "-r", str(tmp_path / "requirements_addition.txt")], check=True
+        )
+    else:
+        with pytest.raises(SystemExit):
+            setup.install_requirements(env, force)
+        run.assert_not_called()

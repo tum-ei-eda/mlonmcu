@@ -34,6 +34,7 @@ from .microtvm_etiss_target import (
     EtissRV64MicroTvmPlatformTarget,
     EtissPerfMicroTvmPlatformTarget,
 )
+from .microtvm_cv32e40p_target import CV32E40PMicroTvmPlatformTarget
 from .microtvm_gvsoc_target import GVSocMicroTvmPlatformTarget
 from .microtvm_spike_target import (
     SpikeMicroTvmPlatformTarget,
@@ -67,6 +68,7 @@ def get_microtvm_platform_targets():
 
 register_microtvm_platform_target("microtvm_zephyr", ZephyrMicroTvmPlatformTarget)
 register_microtvm_platform_target("microtvm_arduino", ArduinoMicroTvmPlatformTarget)
+register_microtvm_platform_target("microtvm_cv32e40p", CV32E40PMicroTvmPlatformTarget)
 register_microtvm_platform_target("microtvm_host", HostMicroTvmPlatformTarget)
 register_microtvm_platform_target("microtvm_etiss", EtissMicroTvmPlatformTarget)
 register_microtvm_platform_target("microtvm_etiss_rv32", EtissRV32MicroTvmPlatformTarget)

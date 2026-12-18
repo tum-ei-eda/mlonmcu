@@ -296,6 +296,7 @@ class RunResult:
         self.failing = run.failing
         self.failed_stage = run.failed_stage
         self.reason = run.reason
+        self.config_tracker = run.config_tracker
         # self.report = run.get_report(session=session)
         self.report = run.get_report()
         # self.artifacts_per_stage = {}
@@ -371,6 +372,7 @@ class Run(Configurable):
         self.config_tracker = None
         if not archived:
             self.config_tracker = ConfigTracker(self.config)
+            self.config_tracker.track_all(set(self.config) & {"session.cleanup", "session.keep_failed"})
         self.run_config = filter_config(
             self.config, "run", self.DEFAULTS, self.OPTIONAL, self.REQUIRED, config_tracker=self.config_tracker
         )
@@ -580,6 +582,10 @@ class Run(Configurable):
         )
         component_config = self.config.copy()  # TODOL get rid of this
         component = component_cls(features=self.features, config=component_config)
+        if self.config_tracker and hasattr(component, "name") and isinstance(getattr(component, "config", None), dict):
+            self.config_tracker.track_all(
+                {f"{component.name}.{key}" for key in component.config} & self.config_tracker.names
+            )
         if isinstance(component, Platform) and context is not None:
             component.set_context(workspace=context.environment.home)
         return component
@@ -932,6 +938,14 @@ class Run(Configurable):
                         extract = artifact.fmt in [ArtifactFormat.MLF, ArtifactFormat.ARCHIVE]
                         # extract = artifact.fmt == ArtifactFormat.MLF
                         # and not isinstance(self.platform, MicroTvmPlatform)
+                        # A fork already has an independent copy of the saved
+                        # payload in its own run directory.
+                        if getattr(artifact, "_checkpoint_restored", False) and artifact.fmt != ArtifactFormat.PATH:
+                            saved = Path(artifact.path)
+                            exported = dest / artifact.name
+                            store = self.dir.resolve() / "checkpoint_artifacts"
+                            if saved.is_relative_to(store) and not exported.exists():
+                                exported.hardlink_to(saved)
                         artifact.export(dest)
                         # Keep the tar as well as the extracted files
                         if extract:
@@ -978,13 +992,19 @@ class Run(Configurable):
             self.failing = False
             self.reason = None
             self.failed_stage = None
+            monitor = getattr(self, "_monitor", None)
             try:
                 from .checkpoint import write
 
+                if monitor:
+                    monitor.emit("start", run=self.idx, stage=stage.name)
                 self.invalidate_from(stage)
                 write(self, "running")
                 result = self._execute_stage(stage)
                 write(self, "complete")
+                if monitor:
+                    monitor.emit("complete", run=self.idx, stage=stage.name)
+                self._cleanup_scratch(stage)
                 return result
             except Exception as exc:
                 self.invalidate_from(stage)
@@ -993,10 +1013,39 @@ class Run(Configurable):
                 self.failed_stage = stage.name
                 from .checkpoint import write
 
+                if monitor:
+                    monitor.emit("failed", run=self.idx, stage=stage.name)
                 write(self, "failed")
+                self._cleanup_scratch(stage, failed=True)
                 raise
             finally:
                 self.unlock()
+
+    def _cleanup_scratch(self, stage, failed=False):
+        """Only reclaim private scratch after the checkpoint has been published."""
+        try:
+            if not getattr(self, "checkpoint_enabled", False) or self.dir is None:
+                return
+            if self.pipeline.specs[stage]["uses"] != "compile":
+                return
+            if not str2bool(self.config.get("session.cleanup", False)):
+                return
+            if failed and str2bool(self.config.get("session.keep_failed", True)):
+                return
+            platform = self.compile_platform
+            if not hasattr(platform, "cleanup_build_dir"):
+                return
+            paths = [
+                artifact.path
+                for variants in self.artifacts_per_stage.values()
+                for items in variants.values()
+                for artifact in items
+                if artifact.path is not None
+            ]
+            platform.cleanup_build_dir(self.dir, paths)
+        except Exception:
+            # Cleanup must never invalidate a committed stage or hide a compile error.
+            logger.warning("Could not clean compile scratch in %s", self.dir, exc_info=True)
 
     def execute_custom_stage(self, stage):
         """Compatibility alias for the common stage engine."""
@@ -1110,12 +1159,12 @@ class Run(Configurable):
                 self._flashed_program = None
                 self._flash_parent = None
 
-    def process(self, until=RunStage.RUN, start=None, skip=None, export=False):
+    def process(self, until=RunStage.RUN, start=None, skip=None, export=False, *, check_config=True):
+        """Execute an inclusive pipeline prefix through the common stage engine."""
         if getattr(self, "_skip_processing", False):
             return self.get_report()
-        if self.config_tracker:
+        if check_config and self.config_tracker:
             self.config_tracker.check()
-        """Execute an inclusive pipeline prefix through the common stage engine."""
         with self.resource_scope():
             post = self.postprocess_stage
             if (
@@ -1294,6 +1343,9 @@ class Run(Configurable):
             pre["Model"] = self.model.name
         if len(self.frontends) > 0:
             pre["Frontend"] = self.get_frontend_name()
+            for frontend in self.frontends:
+                if frontend.name == "polybench":
+                    pre["PolyBench Dataset"] = frontend.dataset.lower()
         if self.framework:
             pre["Framework"] = self.framework.name
         if self.backend:

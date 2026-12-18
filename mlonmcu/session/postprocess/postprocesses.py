@@ -20,10 +20,14 @@
 
 import re
 import ast
+import csv
+import json
 import tempfile
+import subprocess
+from contextlib import contextmanager
 from pathlib import Path
 from io import StringIO
-from collections import defaultdict
+from collections import Counter, defaultdict
 
 import numpy as np
 import pandas as pd
@@ -34,6 +38,7 @@ from mlonmcu.logging import get_logger
 from mlonmcu.setup import utils
 
 from .postprocess import SessionPostprocess, RunPostprocess
+from . import corev, corev_dynamic
 from .vivado import parse_vivado_artifacts
 from .validate_metrics import parse_validate_metrics, parse_classify_metrics
 from .calc_lib_mem_footprints import (
@@ -492,6 +497,20 @@ class Artifact2ColumnPostprocess(RunPostprocess):
         return []
 
 
+@contextmanager
+def _instruction_lines(artifact):
+    if artifact.path is None:
+        yield StringIO(artifact.content)
+    elif Path(artifact.path).suffix == ".zst":
+        with subprocess.Popen(["zstd", "-qdc", artifact.path], stdout=subprocess.PIPE, text=True) as process:
+            yield process.stdout
+            if process.wait():
+                raise RuntimeError("Could not decompress the ETISS instruction trace")
+    else:
+        with Path(artifact.path).open() as stream:
+            yield stream
+
+
 class AnalyseInstructionsPostprocess(RunPostprocess):
     """Counting specific types of instructions."""
 
@@ -509,11 +528,12 @@ class AnalyseInstructionsPostprocess(RunPostprocess):
     def post_run(self, report, artifacts):
         """Called at the end of a run."""
         ret_artifacts = []
-        log_artifact = lookup_artifacts(artifacts, flags=("log_instrs",), fmt=ArtifactFormat.TEXT, first_only=True)
-        assert len(log_artifact) == 1, "To use analyse_instructions process, please enable feature log_instrs."
+        log_artifact = lookup_artifacts(artifacts, flags=("log_instrs",), first_only=True)
+        if len(log_artifact) != 1:
+            raise ValueError("analyse_instructions requires -f log_instrs with mode full or compressed.")
         log_artifact = log_artifact[0]
         is_spike = "spike" in log_artifact.flags
-        is_etiss = "etiss_pulpino" in log_artifact.flags or "etiss" in log_artifact.flags
+        is_etiss = any(flag.startswith("etiss") for flag in log_artifact.flags)
         is_ovpsim = "ovpsim" in log_artifact.flags or "corev_ovpsim" in log_artifact.flags
         is_riscv = is_spike or is_etiss or is_ovpsim
         if is_spike:
@@ -523,72 +543,26 @@ class AnalyseInstructionsPostprocess(RunPostprocess):
             if self.sequences:
                 names = re.compile(r"core\s+\d+:\s0x[0-9abcdef]+\s\(0x[0-9abcdef]+\)\s([\w.]+).*").findall(content)
         elif is_etiss:
-
-            # TODO: generalize
-            def transform_df(df):
-                df["pc"] = df["pc"].apply(lambda x: int(x, 0))
-                df["pc"] = pd.to_numeric(df["pc"])
-                # TODO: normalize instr names
-                df[["instr", "rest"]] = df["rest"].str.split(" # ", n=1, expand=True)
-                df["instr"] = df["instr"].apply(lambda x: x.strip())
-                df["instr"] = df["instr"].astype("category")
-                df[["bytecode", "operands"]] = df["rest"].str.split(" ", n=1, expand=True)
-
-                def detect_size(bytecode):
-                    if bytecode[:2] == "0x":
-                        return len(bytecode[2:]) / 2
-                    elif bytecode[:2] == "0b":
-                        return len(bytecode[2:]) / 8
-                    else:
-                        assert len(set(bytecode)) == 2
-                        return len(bytecode) / 8
-
-                df["size"] = df["bytecode"].apply(detect_size)
-                df["bytecode"] = df["bytecode"].apply(
-                    lambda x: int(x, 16) if "0x" in x else (int(x, 2) if "0b" in x else int(x, 2))
-                )
-                df["bytecode"] = pd.to_numeric(df["bytecode"])
-                df.drop(columns=["rest"], inplace=True)
-                return df
-
-            def process_df(df):
-                encodings = None
-                names = None
-                if self.groups:
-                    # encodings = re.compile(r"0x[0-9abcdef]+:\s\w+\s#\s([0-9a-fx]+)\s.*").findall(content)
-                    # encodings = [f"{enc}" for enc in encodings]
-                    encodings = [bin(enc) for enc in df["bytecode"].values]
-                if self.sequences:
-                    # names = re.compile(r"0x[0-9abcdef]+:\s(\w+)\s#\s[0-9a-fx]+\s.*").findall(content)
-                    names = list(df["instr"].values)
-                return encodings, names
-
-            log_artifact.uncache()
-            encodings = None
-            names = None
-            if self.groups:
-                encodings = []
-            if self.sequences:
-                names = []
-            with pd.read_csv(
-                log_artifact.path, sep=":", names=["pc", "rest"], chunksize=2**22
-            ) as reader:  # TODO: expose chunksize
-                for chunk in reader:
-                    df = transform_df(chunk)
-
-                    encodings_, names_ = process_df(df)
-                    # input(">")
-
-                    encodings = encodings_
-                    names += names_
-            # df = None
-            # content = log_artifact.content
-            # if self.groups:
-            #     encodings = re.compile(r"0x[0-9abcdef]+:\s\w+\s#\s([0-9a-fx]+)\s.*").findall(content)
-            #     encodings = [f"0b{enc}" for enc in encodings]
-            #     # encodings = [f"{enc}" for enc in encodings]
-            # if self.sequences:
-            #     names = re.compile(r"0x[0-9abcdef]+:\s(\w+)\s#\s[0-9a-fx]+\s.*").findall(content)
+            # One pass over file-backed logs, with only the distinct keys and a short rolling window.
+            encodings = Counter()
+            names = Counter()
+            window = []
+            sequence_counts = [Counter() for _ in range(self.seq_depth)]
+            with _instruction_lines(log_artifact) as stream:
+                for line in stream:
+                    asm, sep, detail = line.partition(" # ")
+                    if not sep:
+                        raise ValueError("Invalid PrintInstruction record")
+                    if self.groups:
+                        code = detail.split(None, 1)[0]
+                        encodings[code if code.startswith(("0b", "0x")) else "0b" + code] += 1
+                    if self.sequences or self.corev:
+                        mnemonic = asm.split(":", 1)[1].strip()
+                        names[mnemonic] += 1
+                        if self.sequences:
+                            window = (window + [mnemonic])[-self.seq_depth:]
+                            for n in range(1, len(window) + 1):
+                                sequence_counts[n - 1][";".join(window[-n:])] += 1
         elif is_ovpsim:
             content = log_artifact.content
             if self.groups:
@@ -604,6 +578,10 @@ class AnalyseInstructionsPostprocess(RunPostprocess):
             raise RuntimeError("Uable to determine the used target.")
 
         def _helper(x, top=100):
+            if isinstance(x, Counter):
+                total = sum(x.values())
+                counts = dict(x.most_common(top))
+                return counts, {k: v / total for k, v in counts.items()}
             counts = pd.Series(x).value_counts()
             probs = counts / len(x)
             return dict(counts.head(top)), dict(probs.head(top))
@@ -688,7 +666,12 @@ class AnalyseInstructionsPostprocess(RunPostprocess):
                     return f"{rvc_mapping[combined]} (Compressed)"
                 return major
 
-            majors = list(map(_extract_major_opcode, encodings))
+            if is_etiss:
+                majors = Counter()
+                for code, count in encodings.items():
+                    majors[_extract_major_opcode(code)] += count
+            else:
+                majors = list(map(_extract_major_opcode, encodings))
             major_counts, major_probs = _helper(majors, top=self.top)
             majors_csv = _gen_csv("Major", major_counts, major_probs)
             artifact = Artifact("analyse_instructions_majors.csv", content=majors_csv, fmt=ArtifactFormat.TEXT)
@@ -710,7 +693,7 @@ class AnalyseInstructionsPostprocess(RunPostprocess):
                 return ret
 
             for length in range(1, max_len + 1):
-                names_ = _get_sublists(names, length)
+                names_ = sequence_counts[length - 1] if is_etiss else _get_sublists(names, length)
                 counts, probs = _helper(names_, top=self.top)
                 sequence_csv = _gen_csv("Sequence", counts, probs)
                 artifact = Artifact(
@@ -724,197 +707,20 @@ class AnalyseInstructionsPostprocess(RunPostprocess):
                     post_df[f"AnalyseInstructionsSeq{length}Probs"] = str(probs)
                     report.post_df = post_df
         if self.corev:
-            XCVMAC_INSNS = {
-                "cv.mac",
-                "cv.msu",
-                "cv.mulun",
-                "cv.mulhhun",
-                "cv.mulsn",
-                "cv.mulhhsn",
-                "cv.mulurn",
-                "cv.mulhhurn",
-                "cv.mulsrn",
-                "cv.mulhhsrn",
-                "cv.macun",
-                "cv.machhun",
-                "cv.macsn",
-                "cv.machhsn",
-                "cv.macurn",
-                "cv.machhurn",
-                "cv.macsrn",
-                "cv.machhsrn",
-            }
-            XCVMEM_INSNS = {
-                "cv.lb_ri_inc",
-                "cv.lbu_ri_inc",
-                "cv.lh_ri_inc",
-                "cv.lhu_ri_inc",
-                "cv.lw_ri_inc",
-                "cv.lb_ri_inc",
-                "cv.lbu_ri_inc",
-                "cv.lh_ri_inc",
-                "cv.lhu_ri_inc",
-                "cv.lw_ri_inc",
-                "cv.lb_rr_inc",
-                "cv.lbu_rr_inc",
-                "cv.lh_rr_inc",
-                "cv.lhu_rr_inc",
-                "cv.lw_rr_inc",
-                "cv.lb_rr_inc",
-                "cv.lbu_rr_inc",
-                "cv.lh_rr_inc",
-                "cv.lhu_rr_inc",
-                "cv.lw_rr_inc",
-                "cv.lb_rr",
-                "cv.lbu_rr",
-                "cv.lh_rr",
-                "cv.lhu_rr",
-                "cv.lw_rr",
-                "cv.sb_ri_inc",
-                "cv.sh_ri_inc",
-                "cv.sw_ri_inc",
-                "cv.sb_ri_inc",
-                "cv.sh_ri_inc",
-                "cv.sw_ri_inc",
-                "cv.sb_rr_inc",
-                "cv.sh_rr_inc",
-                "cv.sw_rr_inc",
-                "cv.sb_rr_inc",
-                "cv.sh_rr_inc",
-                "cv.sw_rr_inc",
-                "cv.sb_rr",
-                "cv.sh_rr",
-                "cv.sw_rr",
-            }
-            XCVBI_INSNS = {
-                "cv.bneimm",
-                "cv.beqimm",
-            }
-            XCVALU_INSNS = {
-                "cv.slet",
-                "cv.min",
-                "cv.addnr",
-                "cv.addunr",
-                "cv.addn",
-                "cv.maxu",
-                "cv.subun",
-                "cv.extbz",
-                "cv.addun",
-                "cv.clip",
-                "cv.clipu",
-                "cv.subn",
-                "cv.max",
-                "cv.extbs",
-                "cv.abs",
-                "cv.addurn",
-                "cv.exths",
-                "cv.exthz",
-                "cv.minu",
-                "cv.sletu",
-                "cv.suburn",
-                "cv.addrn",
-                "cv.clipur",
-                "cv.subrn",
-            }
-            XCVBITMANIP_INSNS = {
-                "cv.ror",
-                "cv.clb",
-            }
-            XCVSIMD_INSNS = {
-                "cv.add.h",
-                "cv.add.sc.b",
-                "cv.add.sc.h",
-                "cv.add.sci.h",
-                "cv.and.b",
-                "cv.and.h",
-                "cv.and.sc.h",
-                "cv.and.sci.h",
-                "cv.cmpeq.sc.h",
-                "cv.cmpge.sci.h",
-                "cv.cmpgtu.h",
-                "cv.cmplt.sci.h",
-                "cv.cmpltu.sci.b",
-                "cv.cmpne.sc.h",
-                "cv.cmpne.sci.b",
-                "cv.extract.b",
-                "cv.extract.h",
-                "cv.extractu.b",
-                "cv.extractu.h",
-                "cv.insert.h",
-                "cv.max.h",
-                "cv.max.sci.h",
-                "cv.maxu.h",
-                "cv.or.b",
-                "cv.or.h",
-                "cv.pack",
-                "cv.packhi.b",
-                "cv.packlo.b",
-                "cv.shuffle2.b",
-                "cv.shuffle2.h",
-                "cv.shufflei0.sci.b",
-                "cv.sll.sci.h",
-                "cv.sra.h",
-                "cv.sra.sci.h",
-                "cv.srl.h",
-                "cv.srl.sci.h",
-                "cv.sub.b",
-                "cv.sub.h",
-                "cv.xor.b",
-                "cv.xor.sci.b",
-                "cv.add.sci.b",
-                "cv.cmpeq.b",
-                "cv.cmpgtu.sc.h",
-                "cv.cmpleu.sc.h",
-                "cv.sdotup.h",
-                "cv.sdotup.b",
-                "cv.shuffle.sci.h",
-                "cv.xor.sc.b",
-                "cv.xor.sc.h",
-                "cv.sdotsp.h",
-                "cv.cmpeq.sci.b",
-                "cv.and.sci.b",
-                "cv.dotsp.h",
-                "cv.dotsp.b",
-                "cv.sdotsp.b",
-                "cv.add.b",
-                "cv.dotup.sci.b",
-            }
-            XCVHWLP_INSNS = {
-                "cv.count",
-                "cv.counti",
-                "cv.start",
-                "cv.starti",
-                "cv.end",
-                "cv.endi",
-                "cv.setup",
-                "cv.setupi",
-            }
-
-            def apply_mapping(x):
-                x = x.replace("cv_", "cv.")
-                x = x.replace("_sc", ".sc")
-                x = x.replace("_b", ".b")
-                x = x.replace("_h", ".h")
-                if x in XCVMAC_INSNS:
-                    return "XCVMac"
-                elif x in XCVMEM_INSNS:
-                    return "XCVMem"
-                elif x in XCVALU_INSNS:
-                    return "XCVAlu"
-                elif x in XCVBITMANIP_INSNS:
-                    return "XCVBitmanip"
-                elif x in XCVBI_INSNS:
-                    return "XCVBi"
-                elif x in XCVSIMD_INSNS:
-                    return "XCVSimd"
-                elif x in XCVHWLP_INSNS:
-                    return "XCVHwlp"
-                elif "cv." in x:
-                    return "XCV?"
-                else:
+            def apply_mapping(name):
+                name = name.lower().removeprefix("seal5.").replace("cv_", "cv.")
+                if not name.startswith("cv."):
                     return "Other"
+                if name not in corev.INSTRUCTION_SET:
+                    name = name.replace("_", ".")
+                return corev.INSTRUCTION_SET.get(corev.ALIASES.get(name, name), "XCV?")
 
-            names_ = list(map(apply_mapping, names))
+            if is_etiss:
+                names_ = Counter()
+                for name, count in names.items():
+                    names_[apply_mapping(name)] += count
+            else:
+                names_ = list(map(apply_mapping, names))
             cv_ext_counts, cv_ext_probs = _helper(names_, top=self.top)
             corev_csv = _gen_csv("Set", cv_ext_counts, cv_ext_probs)
             artifact = Artifact("analyse_instructions_corev.csv", content=corev_csv, fmt=ArtifactFormat.TEXT)
@@ -985,6 +791,18 @@ class CompareRowsPostprocess(SessionPostprocess):
         report.main_df = main_df
 
 
+def _uses_mlif(report):
+    """Platform is a name for single-platform runs and a list for multi-platform runs."""
+    supported = {"mlif", "mlif_litex"}
+    for names in report.pre_df["Platform"]:
+        if isinstance(names, str):
+            # CSV reports serialize multi-platform lists using their Python repr.
+            names = ast.literal_eval(names) if names.startswith("[") else [names]
+        if not isinstance(names, (list, tuple)) or supported.isdisjoint(names):
+            return False
+    return True
+
+
 class AnalyseDumpPostprocess(RunPostprocess):
     """Counting static instructions."""
 
@@ -996,57 +814,27 @@ class AnalyseDumpPostprocess(RunPostprocess):
 
     def post_run(self, report, artifacts):
         """Called at the end of a run."""
-        platform = report.pre_df["Platform"]
-        if (platform not in ["mlif", "mlif_litex"]).any():
+        if not _uses_mlif(report):
             return []
         ret_artifacts = []
         dump_artifact = lookup_artifacts(
-            artifacts, name="generic_mlonmcu.dump", fmt=ArtifactFormat.TEXT, first_only=True
+            artifacts, name="generic_mlonmcu.dump", first_only=True
         )
         assert len(dump_artifact) == 1, "Dump artifact not found!"
-        dump_artifact = dump_artifact[0]
-        is_llvm = "llvm" in dump_artifact.flags
-        assert is_llvm, "Non-llvm objdump currently unsupported"
-        content = dump_artifact.content
-        lines = content.split("\n")
+        content = dump_artifact[0].convert(ArtifactFormat.TEXT).content
+        # GNU and LLVM objdump separate the address and encoding differently,
+        # but both put a tab before the instruction mnemonic.
+        instruction = re.compile(
+            r"^\s*[0-9a-fA-F]+:[ \t]*(?:(?:[0-9a-fA-F]{2})+(?: +(?:[0-9a-fA-F]{2})+)* *)?\t\s*(\S+)(?:\s+(.*))?$"
+        )
         counts = {}
         total = 0
-        for line in lines:
-            splitted = line.split("\t")
-            if len(splitted) != 3:
+        for line in content.splitlines():
+            match = instruction.match(line)
+            if not match:
                 continue
-            insn = splitted[1]
-            args = splitted[2]
-            # stop = insn == "cv.lh" and args == "t2, (a0), 0x2"
-            if "seal5." in insn:
-                insn = insn.replace("seal5.", "")
-            if "cv." in insn:
-                if "(" in args and ")" in args:
-                    m = re.compile(r"(.*)\((.*)\)").match(args)
-                    m2 = re.compile(r"(.*)\((.*)\),\s*(.*)").match(args)
-                    if m2:
-                        g = m2.groups()
-                        assert len(g) == 3
-                        _, base, offset = g
-                        fmt = "ri"
-                        try:
-                            offset = int(offset)
-                        except ValueError:
-                            fmt = "rr"
-                        insn += f"_{fmt}"
-                        insn += "_inc"
-                    elif m:
-                        g = m.groups()
-                        assert len(g) == 2
-                        offset, base = g
-                        fmt = "ri"
-                        try:
-                            offset = int(offset)
-                        except ValueError:
-                            fmt = "rr"
-                        insn += f"_{fmt}"
-                        if "!" in base or ")," in base:
-                            insn += "_inc"
+            insn, args = match.groups(default="")
+            insn = corev.dump_mnemonic(insn, args)
             if insn in counts:
                 counts[insn] += 1
             else:
@@ -1078,210 +866,24 @@ class AnalyseCoreVCountsPostprocess(RunPostprocess):
     def post_run(self, report, artifacts):
         """Called at the end of a run."""
         ret_artifacts = []
-        count_artifact = lookup_artifacts(artifacts, name="dump_counts.csv", fmt=ArtifactFormat.TEXT, first_only=True)
+        count_artifact = lookup_artifacts(artifacts, name="dump_counts.csv", first_only=True)
         assert len(count_artifact) == 1, "To use analyse_corev_counts postprocess, analyse_dump needs to run first."
-        count_artifact = count_artifact[0]
-        content = count_artifact.content
+        content = count_artifact[0].convert(ArtifactFormat.TEXT).content
 
         lines = content.split("\n")
 
-        XCVMAC_INSNS = {
-            "cv.mac",
-            "cv.msu",
-            "cv.mulun",
-            "cv.mulhhun",
-            "cv.mulsn",
-            "cv.mulhhsn",
-            "cv.mulurn",
-            "cv.mulhhurn",
-            "cv.mulsrn",
-            "cv.mulhhsrn",
-            "cv.macun",
-            "cv.machhun",
-            "cv.macsn",
-            "cv.machhsn",
-            "cv.macurn",
-            "cv.machhurn",
-            "cv.macsrn",
-            "cv.machhsrn",
-        }
-        XCVMEM_INSNS = {
-            "cv.lb_ri_inc",
-            "cv.lbu_ri_inc",
-            "cv.lh_ri_inc",
-            "cv.lhu_ri_inc",
-            "cv.lw_ri_inc",
-            "cv.lb_ri_inc",
-            "cv.lbu_ri_inc",
-            "cv.lh_ri_inc",
-            "cv.lhu_ri_inc",
-            "cv.lw_ri_inc",
-            "cv.lb_rr_inc",
-            "cv.lbu_rr_inc",
-            "cv.lh_rr_inc",
-            "cv.lhu_rr_inc",
-            "cv.lw_rr_inc",
-            "cv.lb_rr_inc",
-            "cv.lbu_rr_inc",
-            "cv.lh_rr_inc",
-            "cv.lhu_rr_inc",
-            "cv.lw_rr_inc",
-            "cv.lb_rr",
-            "cv.lbu_rr",
-            "cv.lh_rr",
-            "cv.lhu_rr",
-            "cv.lw_rr",
-            "cv.sb_ri_inc",
-            "cv.sh_ri_inc",
-            "cv.sw_ri_inc",
-            "cv.sb_ri_inc",
-            "cv.sh_ri_inc",
-            "cv.sw_ri_inc",
-            "cv.sb_rr_inc",
-            "cv.sh_rr_inc",
-            "cv.sw_rr_inc",
-            "cv.sb_rr_inc",
-            "cv.sh_rr_inc",
-            "cv.sw_rr_inc",
-            "cv.sb_rr",
-            "cv.sh_rr",
-            "cv.sw_rr",
-        }
-        XCVBI_INSNS = {
-            "cv.bneimm",
-            "cv.beqimm",
-        }
-        XCVALU_INSNS = {
-            "cv.slet",
-            "cv.min",
-            "cv.addnr",
-            "cv.addunr",
-            "cv.addn",
-            "cv.maxu",
-            "cv.subun",
-            "cv.extbz",
-            "cv.addun",
-            "cv.clip",
-            "cv.clipu",
-            "cv.subn",
-            "cv.max",
-            "cv.extbs",
-            "cv.abs",
-            "cv.addurn",
-            "cv.exths",
-            "cv.exthz",
-            "cv.minu",
-            "cv.sletu",
-            "cv.suburn",
-            "cv.addrn",
-            "cv.clipur",
-            "cv.subrn",
-        }
-        XCVBITMANIP_INSNS = {
-            "cv.ror",
-            "cv.clb",
-        }
-        XCVSIMD_INSNS = {
-            "cv.add.h",
-            "cv.add.sc.b",
-            "cv.add.sc.h",
-            "cv.add.sci.h",
-            "cv.and.b",
-            "cv.and.h",
-            "cv.and.sc.h",
-            "cv.and.sci.h",
-            "cv.cmpeq.sc.h",
-            "cv.cmpge.sci.h",
-            "cv.cmpgtu.h",
-            "cv.cmplt.sci.h",
-            "cv.cmpltu.sci.b",
-            "cv.cmpne.sc.h",
-            "cv.cmpne.sci.b",
-            "cv.extract.b",
-            "cv.extract.h",
-            "cv.extractu.b",
-            "cv.extractu.h",
-            "cv.insert.h",
-            "cv.max.h",
-            "cv.max.sci.h",
-            "cv.maxu.h",
-            "cv.or.b",
-            "cv.or.h",
-            "cv.pack",
-            "cv.packhi.b",
-            "cv.packlo.b",
-            "cv.shuffle2.b",
-            "cv.shuffle2.h",
-            "cv.shufflei0.sci.b",
-            "cv.sll.sci.h",
-            "cv.sra.h",
-            "cv.sra.sci.h",
-            "cv.srl.h",
-            "cv.srl.sci.h",
-            "cv.sub.b",
-            "cv.sub.h",
-            "cv.xor.b",
-            "cv.xor.sci.b",
-            "cv.add.sci.b",
-            "cv.cmpeq.b",
-            "cv.cmpgtu.sc.h",
-            "cv.cmpleu.sc.h",
-            "cv.sdotup.h",
-            "cv.sdotup.b",
-            "cv.shuffle.sci.h",
-            "cv.xor.sc.b",
-            "cv.xor.sc.h",
-            "cv.sdotsp.h",
-            "cv.cmpeq.sci.b",
-            "cv.and.sci.b",
-            "cv.dotsp.h",
-            "cv.dotsp.b",
-            "cv.sdotsp.b",
-            "cv.add.b",
-            "cv.dotup.sci.b",
-        }
-        XCVHWLP_INSNS = {
-            "cv.count",
-            "cv.counti",
-            "cv.start",
-            "cv.starti",
-            "cv.end",
-            "cv.endi",
-            "cv.setup",
-            "cv.setupi",
-        }
+        histograms = lookup_artifacts(artifacts, name="etiss_pc_counts.json")
+        if histograms:
+            dump = lookup_artifacts(artifacts, name="generic_mlonmcu.dump")
+            if len(dump) != 1 or len(histograms) != 1:
+                raise ValueError("Expected one linked disassembly and one matching ETISS histogram")
+            ret_artifacts.extend(corev_dynamic.run_artifacts(
+                report, dump[0].content, histograms[0].content, self.to_file, self.to_df
+            ))
 
-        unknowns = []
-        cv_ext_totals = {
-            "XCVMac": len(XCVMAC_INSNS),
-            "XCVMem": len(XCVMEM_INSNS),
-            "XCVBi": len(XCVBI_INSNS),
-            "XCVAlu": len(XCVALU_INSNS),
-            "XCVBitmanip": len(XCVBITMANIP_INSNS),
-            "XCVSimd": len(XCVSIMD_INSNS),
-            "XCVHwlp": len(XCVHWLP_INSNS),
-            "Unknown": 0,
-        }
-        cv_ext_counts = {
-            "XCVMac": 0,
-            "XCVMem": 0,
-            "XCVBi": 0,
-            "XCVAlu": 0,
-            "XCVBitmanip": 0,
-            "XCVSimd": 0,
-            "XCVHwlp": 0,
-            "Unknown": 0,
-        }
-        cv_ext_unique_counts = {
-            "XCVMac": 0,
-            "XCVMem": 0,
-            "XCVBi": 0,
-            "XCVAlu": 0,
-            "XCVBitmanip": 0,
-            "XCVSimd": 0,
-            "XCVHwlp": 0,
-            "Unknown": 0,
-        }
+        cv_ext_totals = {ext: len(names) for ext, names in corev.EXTENSIONS.items()}
+        cv_ext_counts = dict.fromkeys([*corev.EXTENSIONS, "Unknown"], 0)
+        used_insns = {ext: set() for ext in cv_ext_counts}
         total_counts = 0
         cv_counts_csv = "Instruction,Count,Probability\n"
         cv_counts = {}
@@ -1295,32 +897,12 @@ class AnalyseCoreVCountsPostprocess(RunPostprocess):
             count = int(splitted[1])
             cv_counts[insn] = count
             total_counts += count
-            if insn in XCVMAC_INSNS:
-                cv_ext_counts["XCVMac"] += count
-                cv_ext_unique_counts["XCVMac"] += 1
-            elif insn in XCVMEM_INSNS:
-                cv_ext_counts["XCVMem"] += count
-                cv_ext_unique_counts["XCVMem"] += 1
-            elif insn in XCVBI_INSNS:
-                cv_ext_counts["XCVBi"] += count
-                cv_ext_unique_counts["XCVBi"] += 1
-            elif insn in XCVALU_INSNS:
-                cv_ext_counts["XCVAlu"] += count
-                cv_ext_unique_counts["XCVAlu"] += 1
-            elif insn in XCVBITMANIP_INSNS:
-                cv_ext_counts["XCVBitmanip"] += count
-                cv_ext_unique_counts["XCVBitmanip"] += 1
-            elif insn in XCVSIMD_INSNS:
-                cv_ext_counts["XCVSimd"] += count
-                cv_ext_unique_counts["XCVSimd"] += 1
-            elif insn in XCVHWLP_INSNS:
-                cv_ext_counts["XCVHwlp"] += count
-                cv_ext_unique_counts["XCVHwlp"] += 1
-            else:
-                cv_ext_counts["Unknown"] += count
-                cv_ext_unique_counts["Unknown"] += 1
-                if insn not in unknowns:
-                    unknowns.append(insn)
+            canonical = corev.ALIASES.get(insn.lower(), insn.lower())
+            ext = corev.INSTRUCTION_SET.get(canonical, "Unknown")
+            cv_ext_counts[ext] += count
+            used_insns[ext].add(canonical)
+        unknowns = sorted(used_insns["Unknown"])
+        cv_ext_unique_counts = {ext: len(names) for ext, names in used_insns.items()}
         cv_ext_totals["Unknown"] = len(unknowns)
         cv_ext_counts_csv = "Set,Count,Probability\n"
         for ext, count in sorted(cv_ext_counts.items(), key=lambda item: item[1]):
@@ -1364,6 +946,158 @@ class AnalyseCoreVCountsPostprocess(RunPostprocess):
             report.post_df = post_df
         assert self.to_file or self.to_df, "Either to_file or to_df have to be true"
         return ret_artifacts
+
+
+class AggregateCoreVCountsPostprocess(SessionPostprocess):
+    """Aggregate static CORE-V counts and distinct instruction coverage globally and by frontend."""
+
+    to_df = cfg(False, cast=str2bool)
+    to_file = cfg(True, cast=str2bool)
+
+    def __init__(self, features=None, config=None):
+        super().__init__("aggregate_corev_counts", features=features, config=config)
+
+    @staticmethod
+    def _summarize(counts):
+        ordered = dict(sorted(counts.items(), key=lambda item: (-item[1], item[0])))
+        total = sum(counts.values())
+        set_counts = Counter()
+        emitted = defaultdict(set)
+        for mnemonic, count in ordered.items():
+            canonical = corev.ALIASES.get(mnemonic.lower(), mnemonic.lower())
+            ext = corev.INSTRUCTION_SET.get(canonical, "Unknown")
+            set_counts[ext] += count
+            if count > 0:
+                emitted[ext].add(canonical)
+
+        available = {ext: len(names) for ext, names in corev.EXTENSIONS.items()}
+        used = {ext: len(emitted[ext]) for ext in available}
+        used["XCVTotal"] = sum(used.values())
+        available["XCVTotal"] = sum(available.values())
+        if "Unknown" in set_counts:
+            used["Unknown"] = len(emitted["Unknown"])
+            available["Unknown"] = None
+
+        extensions = sorted(corev.EXTENSIONS.keys() | set_counts.keys(), key=lambda ext: (-set_counts[ext], ext))
+        rows = []
+        coverage = {}
+        for ext in [*extensions, "XCVTotal"]:
+            count = total if ext == "XCVTotal" else set_counts[ext]
+            coverage[ext] = {
+                "UniqueEmitted": used[ext],
+                "Available": available[ext],
+                "Coverage": used[ext] / available[ext] if available[ext] else None,
+            }
+            rows.append({"Set": ext, "Count": count, "ShareOfCoreV": count / total if total else 0.0, **coverage[ext]})
+
+        metrics = {"XCVCounts": ordered, "XCVExtCounts": dict(set_counts), "XCVExtCoverage": coverage}
+        return metrics, rows
+
+    @staticmethod
+    def _tables(metrics, rows):
+        instructions = pd.DataFrame(metrics["XCVCounts"].items(), columns=["Instruction", "Count"])
+        total = sum(metrics["XCVCounts"].values())
+        instructions["ShareOfCoreV"] = instructions["Count"] / total if total else 0.0
+        return instructions, pd.DataFrame(rows).astype({"Available": "Int64"})
+
+    def post_session(self, report, artifacts):
+        if not (self.to_df or self.to_file):
+            raise ValueError("aggregate_corev_counts requires to_df or to_file")
+        labels = lookup_artifacts(artifacts, flags=("label",), first_only=True)
+        if not labels:
+            raise ValueError("aggregate_corev_counts requires the session directory")
+        runs_dir = Path(labels[0].path).parent / "runs"
+        counts = Counter()
+        by_frontend = defaultdict(Counter)
+        dynamic = defaultdict(list)
+        datasets = report.pre_df.get("PolyBench Dataset")
+        if datasets is not None:
+            datasets = datasets.fillna("").groupby(report.pre_df["Run"]).first()
+        frontends = None
+        if "Frontend" in report.pre_df:
+            # Runs with multiple frontends form one group so their counts remain additive.
+            frontends = report.pre_df["Frontend"].map(
+                lambda value: json.dumps(value) if isinstance(value, (list, tuple)) else value
+            ).fillna("Unknown")
+            run_frontends = frontends.groupby(report.pre_df["Run"]).first()
+        runs = report.pre_df["Run"]
+        if "Failing" in report.post_df:
+            failed = runs[report.post_df["Failing"].eq(True).fillna(False)].unique()
+            if len(failed):
+                logger.warning("Excluding %d failed runs from the CORE-V summary", len(failed))
+                runs = runs[~runs.isin(failed)]
+                if runs.empty:
+                    return []
+        for run_id in runs.unique():
+            run_counts = Counter()
+            run_dir = runs_dir / str(run_id)
+            # Only inspect stage export locations. Checkpoints may contain
+            # additional links or historical copies of the same CSV.
+            roots = [run_dir, *run_dir.glob("stages/*")]
+            dirs = [directory for root in roots for directory in (root, *root.glob("sub/*"))]
+            for directory in dirs:
+                profile = directory / "dynamic_corev.json"
+                if profile.is_file():
+                    data = json.loads(profile.read_text())
+                    dataset = str(datasets.at[run_id]) if datasets is not None else ""
+                    dynamic[data["scope"], "Total", ""].append(data)
+                    if frontends is not None:
+                        dynamic[data["scope"], run_frontends.at[run_id], dataset].append(data)
+            inputs = [directory / "cv_counts.csv" for directory in dirs if (directory / "cv_counts.csv").is_file()]
+            if not inputs:
+                raise ValueError(f"No CORE-V counts for run {run_id}. Run analyse_dump and analyse_corev_counts first.")
+            for path in inputs:
+                with path.open(newline="", encoding="utf-8") as handle:
+                    reader = csv.DictReader(handle)
+                    if not {"Instruction", "Count"}.issubset(reader.fieldnames or []):
+                        raise ValueError(f"Expected Instruction and Count columns in {path}")
+                    for row in reader:
+                        run_counts[row["Instruction"]] += int(row["Count"])
+            counts.update(run_counts)
+            if frontends is not None:
+                by_frontend[run_frontends.at[run_id]].update(run_counts)
+
+        metrics, global_rows = self._summarize(counts)
+        outputs = corev_dynamic.session_artifacts(dynamic) if self.to_file else []
+        if self.to_df:
+            for name, value in metrics.items():
+                report.post_df[f"Global{name}"] = json.dumps(value)
+        if self.to_file:
+            instructions, global_extensions = self._tables(metrics, global_rows)
+            for name, table in (
+                ("global_cv_counts.csv", instructions),
+                ("global_cv_ext_counts.csv", global_extensions),
+            ):
+                outputs.append(Artifact(name, content=table.to_csv(index=False), fmt=ArtifactFormat.TEXT))
+
+        group_metrics = defaultdict(dict)
+        group_tables = defaultdict(list)
+        for frontend, group_counts in sorted(by_frontend.items()):
+            metrics, rows = self._summarize(group_counts)
+            if self.to_df:
+                for name, value in metrics.items():
+                    group_metrics[name][frontend] = json.dumps(value)
+            if self.to_file:
+                instructions, extensions = self._tables(metrics, rows)
+                for name, table in (
+                    ("frontend_cv_counts.csv", instructions),
+                    ("frontend_cv_ext_counts.csv", extensions),
+                ):
+                    table.insert(0, "Frontend", frontend)
+                    group_tables[name].append(table)
+        for name, groups in group_metrics.items():
+            report.post_df[f"Frontend{name}"] = frontends.map(groups)
+        if group_tables:
+            total = global_rows[-1]  # XCVTotal across all contributing runs.
+            group_tables["frontend_cv_counts.csv"].append(pd.DataFrame([{
+                "Frontend": "Total", "Instruction": "XCVTotal",
+                "Count": total["Count"], "ShareOfCoreV": total["ShareOfCoreV"],
+            }]))
+            group_tables["frontend_cv_ext_counts.csv"].append(global_extensions.assign(Frontend="Total"))
+        for name, tables in group_tables.items():
+            content = pd.concat(tables, ignore_index=True).to_csv(index=False)
+            outputs.append(Artifact(name, content=content, fmt=ArtifactFormat.TEXT))
+        return outputs
 
 
 class ValidateOutputsPostprocess(RunPostprocess):
@@ -1700,8 +1434,7 @@ class AnalyseLinkerMapPostprocess(RunPostprocess):
 
     def post_run(self, report, artifacts):
         """Called at the end of a run."""
-        platform = report.pre_df["Platform"]
-        if (platform not in ["mlif", "mlif_litex"]).any():
+        if not _uses_mlif(report):
             return []
         ret_artifacts = []
         elf_artifact = lookup_artifacts(artifacts, name="generic_mlonmcu", fmt=ArtifactFormat.BIN, first_only=True)

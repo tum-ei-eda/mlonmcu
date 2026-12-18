@@ -201,6 +201,9 @@ def add_flow_options(parser):
         default=False,
         help="Display progress bar (default: %(default)s)",
     )
+    from .monitor import add_monitor_options
+
+    add_monitor_options(flow_parser)
     flow_parser.add_argument(
         "--noop",
         action=argparse.BooleanOptionalAction,
@@ -347,18 +350,23 @@ def kickoff_runs(args, until, context):
         print_report = str2bool(value) if isinstance(value, str) else value
     elif "print_report" in context.environment.vars:
         print_report = bool(context.environment.vars["print_report"])
-    with session:
+    from .monitor import monitor_session
+
+    with session, monitor_session(args, session, until) as monitor:
         success = session.process_runs(
             until=until,
             per_stage=per_stage,
             print_report=print_report,
             num_workers=args.parallel,
             num_workers_per_stage=args.parallel_per_stage,
-            progress=args.progress,
+            progress=args.progress and monitor is None,
+            monitor=monitor,
             context=context,
             export=True,
             noop=args.noop,
         )
+        if monitor:
+            monitor.status = "failed" if not success else "skipped" if args.noop else "finished"
     if not success:
         logger.error("At least one error occured!")
         sys.exit(1)

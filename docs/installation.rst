@@ -49,3 +49,18 @@ Once you have a copy of the source, you can install it with:
 
 .. _Github repo: https://github.com/tum-ei-eda/mlonmcu
 .. _tarball: https://github.com/tum-ei-eda/mlonmcu/tarball/master
+
+Workspace Python requirements
+-----------------------------
+
+After creating a workspace with ``mlonmcu init --venv``, use its launcher to
+generate and install the Python packages selected by its configuration.
+
+.. code-block:: console
+
+    $ ./workspace/mlonmcu setup --install-requirements
+
+Run the command again after changing the workspace's features or Python
+requirements. Use ``setup -g`` to generate the file for inspection. When the
+workspace venv is unavailable, activate a custom venv and confirm the displayed
+interpreter, or use ``setup --install-requirements --force`` for unattended use.

@@ -19,6 +19,7 @@
 """Artifacts defintions internally used to refer to intermediate results."""
 
 import copy
+from tempfile import TemporaryDirectory
 from enum import IntFlag, auto
 from pathlib import Path
 
@@ -194,26 +195,36 @@ class Artifact:
             )
             if payload is not None and filename.read_bytes() == payload:
                 return
-        if self.fmt in [ArtifactFormat.TEXT, ArtifactFormat.SOURCE]:
-            assert not extract, "extract option is only available for ArtifactFormat.MLF"
-            with open(filename, "w", encoding="utf-8") as handle:
-                handle.write(self.content)
-        elif self.fmt in [ArtifactFormat.RAW, ArtifactFormat.BIN]:
-            assert not extract, "extract option is only available for ArtifactFormat.MLF"
-            with open(filename, "wb") as handle:
-                handle.write(self.raw)
-        elif self.fmt in [ArtifactFormat.MLF, ArtifactFormat.SHARED_OBJECT, ArtifactFormat.ARCHIVE]:
-            with open(filename, "wb") as handle:
-                handle.write(self.raw)
-            if extract:
-                utils.extract(filename, dest)
-                # os.remove(filename)
-        elif self.fmt in [ArtifactFormat.PATH]:
-            assert not extract, "extract option is only available for ArtifactFormat.MLF"
+        if extract:
+            assert self.fmt in (ArtifactFormat.MLF, ArtifactFormat.SHARED_OBJECT, ArtifactFormat.ARCHIVE)
+        if filename.is_file() and filename.stat().st_nlink > 1:
+            # A checkpoint may still reference this inode after a later stage
+            # exports another artifact under the same name.
+            payload = (
+                self.content.encode("utf-8") if self.fmt in (ArtifactFormat.TEXT, ArtifactFormat.SOURCE) else self.raw
+            )
+            if payload is None or filename.read_bytes() != payload:
+                with TemporaryDirectory(dir=filename.parent) as tmp:
+                    replacement = Path(tmp) / filename.name
+                    self._write_file(replacement)
+                    if self.fmt != ArtifactFormat.PATH:
+                        replacement.chmod(filename.stat().st_mode & 0o777)
+                    replacement.replace(filename)
+        else:
+            self._write_file(filename)
+        if extract:
+            utils.extract(filename, dest)
+        self.path = filename if self.path is None else self.path
+
+    def _write_file(self, filename):
+        if self.fmt in (ArtifactFormat.TEXT, ArtifactFormat.SOURCE):
+            filename.write_text(self.content, encoding="utf-8")
+        elif self.fmt in (ArtifactFormat.RAW, ArtifactFormat.MLF, ArtifactFormat.SHARED_OBJECT, ArtifactFormat.ARCHIVE):
+            filename.write_bytes(self.raw)
+        elif self.fmt == ArtifactFormat.PATH:
             utils.copy(self.path, filename)
         else:
             raise NotImplementedError
-        self.path = filename if self.path is None else self.path
 
     def _extracted_payload_matches(self, dest):
         """Keep restored generated sources' timestamps when extraction is already intact."""

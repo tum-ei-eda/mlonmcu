@@ -32,7 +32,7 @@ import yaml
 from mlonmcu.session.run import Run, RunInitializer, RunResult
 from mlonmcu.logging import get_logger
 from mlonmcu.report import Report
-from mlonmcu.config import Configurable, cfg, filter_config, str2bool
+from mlonmcu.config import ConfigTracker, Configurable, cfg, filter_config, str2bool
 
 from .run import RunStage
 from .rpc import RemoteConfig
@@ -56,6 +56,8 @@ class Session(Configurable):
     report_fmt = cfg("csv", cast=str)
     executor = cfg("thread_pool", cast=str)
     use_init_stage = cfg(False, cast=str2bool)
+    cleanup = cfg(False, cast=str2bool)
+    keep_failed = cfg(True, cast=str2bool)
     cleanup_runs = cfg(False, cast=str2bool)
     ccache_cleanup = cfg(False, cast=str2bool)
     shuffle = cfg(False, cast=str2bool)
@@ -78,6 +80,7 @@ class Session(Configurable):
         self.closed_at = None
         self.runs = []
         self.results = []
+        self._warned_unused_config = False
         self.report = None
         self.next_run_idx = 0
         self.archived = archived
@@ -223,6 +226,7 @@ class Session(Configurable):
         export=False,
         context=None,
         noop=False,
+        monitor=None,
     ):
         """Process a runs in this session until a given stage."""
 
@@ -231,6 +235,13 @@ class Session(Configurable):
 
         assert len(self.runs) > 0, "List of runs is empty"
         self.enumerate_runs(initialize=False)
+        # Keep the policy with the run, including initializers sent to workers.
+        for run in self.runs:
+            if self.cleanup and isinstance(run, (Run, RunInitializer)):
+                if run.config is None:
+                    run.config = {}
+                run.config.setdefault("session.cleanup", True)
+                run.config.setdefault("session.keep_failed", self.keep_failed)
         if not getattr(self, "recovering", False):
             self._save_manifest(until, "running")
         if not self.needs_initializer:
@@ -267,6 +278,7 @@ class Session(Configurable):
             batch_size=self.batch_size,
             parallel_jobs=self.parallel_jobs,
             remote_config=remote_config,
+            monitor=monitor,
         )
         if noop:
             logger.info(self.prefix + "Skipping processing of runs")
@@ -276,9 +288,19 @@ class Session(Configurable):
             return True
 
         self.runs, self.results = scheduler.process(export=export, context=context)
+        if monitor:
+            monitor.log.emit("phase", name="postprocessing")
+        if not self._warned_unused_config:
+            tracker = ConfigTracker()
+            for result in self.results:
+                if result and result.config_tracker:
+                    tracker = tracker.merge(result.config_tracker)
+            self._warned_unused_config = tracker.check()
         report = self.get_reports(results=self.results)
         scheduler.print_summary()
         report = scheduler.postprocess(report, dest=self.dir, context=context)
+        if monitor:
+            monitor.log.emit("phase", name="exporting")
         report_file = Path(self.dir) / f"report.{self.report_fmt}"
         report.export(report_file)
         results_dir = context.environment.paths["results"].path

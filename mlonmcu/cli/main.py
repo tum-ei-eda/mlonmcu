@@ -30,10 +30,12 @@ from mlonmcu.logging import get_logger
 import mlonmcu.cli.init as init
 import mlonmcu.cli.setup as setup
 import mlonmcu.cli.flow as flow
+import mlonmcu.cli.combine as combine
 import mlonmcu.cli.cleanup as cleanup
 import mlonmcu.cli.export as export
 import mlonmcu.cli.env as env
 import mlonmcu.cli.models as models
+import mlonmcu.cli.monitor as monitor
 import mlonmcu.cli.postprocess as postprocess
 from .common import handle_logging_flags, add_common_options
 from ..version import __version__
@@ -130,6 +132,8 @@ def main(args=None):
     export.get_parser(subparsers)
     env.get_parser(subparsers)
     models.get_parser(subparsers)
+    monitor.get_parser(subparsers)
+    combine.get_parser(subparsers)
     postprocess.get_parser(subparsers)
     args = parser.parse_args(argv)
     from .replay import explicit_options

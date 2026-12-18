@@ -10,6 +10,7 @@ import pandas as pd
 import pytest
 import yaml
 
+from mlonmcu.artifact import Artifact, ArtifactFormat
 from mlonmcu.context.context import MlonMcuContext
 from mlonmcu.session.run import RunInitializer
 from mlonmcu.session.checkpoint import read
@@ -99,6 +100,20 @@ def start(workspace, executor="thread_pool", until="load", comments=("good",), p
                 session.add_run(RunInitializer(pipeline=PIPELINE, comment=comment, config={"run.stage_subdirs": True}))
             result = session.process_runs(until=until, context=context, export=True, per_stage=per_stage)
         return session.dir, result
+
+
+def test_checkpoint_shares_storage_until_export_is_replaced(workspace):
+    session, success = start(workspace)
+    assert success
+    run_dir = session / "runs/0"
+    checkpoint = read(run_dir / "checkpoint.json")
+    saved = Path(checkpoint["artifacts"]["LOAD"]["default"][0]["path"])
+    exported = next((run_dir / "stages").rglob("model.bin"))
+    assert exported.samefile(saved)
+
+    Artifact("model.bin", raw=b"replacement", fmt=ArtifactFormat.RAW).export(exported)
+    assert exported.read_bytes() == b"replacement"
+    assert saved.read_bytes() == b"model"
 
 
 def calls(directory, idx=0):

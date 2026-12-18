@@ -45,6 +45,17 @@ from mlonmcu.environment.python_utils import get_workspace_process_env
 logger = get_logger()
 
 
+EXPORT_ARCHIVES = {".tar.gz": "gztar", ".tar.xz": "xztar", ".tar": "tar", ".zip": "zip"}
+_CHECKPOINT_FILES = {
+    "checkpoint.json",
+    "checkpoint.json.tmp",
+    "checkpoint_required",
+    "checkpoint_artifacts",
+    "stage_checkpoints",
+    "inherited_artifacts",
+}
+
+
 def lookup_environment() -> Environment:
     """Helper function to automatically find a suitable environment.
 
@@ -690,13 +701,15 @@ class MlonMcuContext:
             return user_vars[key]
         return self.cache[key, flags]
 
-    def export(self, dest, session_ids=None, run_ids=None, session_labels=None, interactive=True):
+    def export(
+        self, dest, session_ids=None, run_ids=None, session_labels=None, interactive=True, *, exclude_checkpoints=False
+    ):
         dest = Path(dest)
         if (dest.is_file() and dest.exists()) or (dest.is_dir() and utils.is_populated(dest)):
             if not ask_user("Destination is already populated! Overwrite?", default=True, interactive=interactive):
                 print("Aborted")
                 return
-        dest_, ext = os.path.splitext(dest)
+        ext = next((suffix for suffix in EXPORT_ARCHIVES if dest.name.endswith(suffix)), None)
         if session_labels is None:
             session_labels = []
         if session_ids is None:
@@ -706,7 +719,7 @@ class MlonMcuContext:
             session_ids = [-1]
 
         if run_ids is not None:
-            assert len(session_ids) == 1, "Can only choose runs of a single session"
+            assert len(session_ids) + len(session_labels) == 1, "Can only choose runs of a single session"
 
         def find_session(session_id: Optional[int] = None, session_label: Optional[str] = None):
             assert (session_id is None) ^ (session_label is None)
@@ -738,6 +751,35 @@ class MlonMcuContext:
 
         with tempfile.TemporaryDirectory() as tmpdirname:
             tmpdir = Path(tmpdirname)
+            # Preserve hard links inside the staging tree, including when it
+            # lives on a different filesystem from the original run.
+            staged_links = {}
+
+            def copy_artifact(src, dst):
+                stat = os.stat(src)
+                if stat.st_nlink > 1:
+                    inode = (stat.st_dev, stat.st_ino)
+                    if inode in staged_links:
+                        os.link(staged_links[inode], dst)
+                        return dst
+                    staged_links[inode] = dst
+                return shutil.copy2(src, dst)
+
+            def copy_runs(src, dst, whole_session):
+                def ignore(directory, names):
+                    path = Path(directory)
+                    run_root = path.parent == src and path.name.isdecimal() if whole_session else path == src
+                    return _CHECKPOINT_FILES.intersection(names) if run_root else set()
+
+                shutil.copytree(
+                    src,
+                    dst,
+                    dirs_exist_ok=True,
+                    symlinks=whole_session,
+                    copy_function=copy_artifact,
+                    ignore=ignore if exclude_checkpoints else None,
+                )
+
             sessions = []
             for label in session_labels:
                 session = find_session(session_label=label)
@@ -756,42 +798,45 @@ class MlonMcuContext:
                     )
                     sys.exit(1)
                 sessions.append(session)
-            for session in sessions:
+            for session in dict.fromkeys(sessions):
                 if len(sessions) == 1:
                     base = tmpdir
                 else:
-                    base = tmpdir / str(sid)
+                    base = tmpdir / str(session.idx)
                 if run_ids is None:
                     src = session.dir / "runs"
                     report_path = session.dir / "report.csv"  # TODO: only works for csv
                     # TODO: use artifacts from restored session instead
-                    shutil.copytree(
-                        src, base, dirs_exist_ok=True, symlinks=True
-                    )  # Warning: dirs_exist_ok=True requires python 3.8+
+                    copy_runs(src, base, whole_session=True)
+                    # Keep the exported latest alias inside the exported session.
+                    latest = base / "latest"
+                    if latest.is_symlink():
+                        target = (src / "latest").resolve()
+                        if target.parent == src.resolve():
+                            latest.unlink()
+                            latest.symlink_to(target.name)
                     if report_path.is_file():
                         shutil.copyfile(report_path, base / "report.csv")
                 else:
                     base = base / "runs"
-                    for rid in run_ids:
+                    for rid in dict.fromkeys(run_ids):
                         if rid >= len(session.runs):
                             print(
-                                f"Lookup for run id {rid} failed in session {sid}. Available:",
+                                f"Lookup for run id {rid} failed in session {session.idx}. Available:",
                                 " ".join([str(i) for i in range(len(session.runs))]),
                             )
                             sys.exit(1)
                         run = session.runs[rid]  # TODO: We currently do not check if the index actually exists
                         assert run is not None
-                        if len(run_ids) == 1 and len(session_ids) == 1:
+                        if len(run_ids) == 1 and len(sessions) == 1:
                             run_base = tmpdir
                         else:
                             run_base = base / str(rid)
                         src = run.dir
-                        shutil.copytree(
-                            src, run_base, dirs_exist_ok=True
-                        )  # Warning: dirs_exist_ok=True requires python 3.8+
-            if ext in [".zip", ".tar"]:
+                        copy_runs(src, run_base, whole_session=False)
+            if ext:
                 print(f"Creating archive: {dest}")
-                shutil.make_archive(dest_, ext[1:], tmpdirname)
+                shutil.make_archive(str(dest).removesuffix(ext), EXPORT_ARCHIVES[ext], tmpdirname)
             else:
                 print(f"Creating directory: {dest}")
                 if dest.is_dir():

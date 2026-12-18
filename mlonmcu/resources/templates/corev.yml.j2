@@ -73,6 +73,9 @@ repos:
   microtvm_etiss:
     url: "https://github.com/PhilippvK/microtvm-etiss-template.git"
     ref: 4460f539f6607b0c8b90321e7cb80e28d1e1fbe2
+  microtvm_cv32e40p:
+    url: https://github.com/PhilippvK/microtvm-cv32e40p-template.git
+    ref: bc3f53b2b23724694f3b94987f94c22812c776cf
   microtvm_spike:
     url: "https://github.com/PhilippvK/microtvm-spike-template.git"
     ref: ffba460345f5b8682e2a6cb315699ff872c6221e
@@ -225,6 +228,8 @@ targets:
     enabled: true
     features:
       xcorev: true
+  microtvm_cv32e40p:
+    enabled: true
   microtvm_host:
     enabled: true
   microtvm_spike:
@@ -253,6 +258,7 @@ platforms:
   microtvm:
     enabled: true
     features:
+      metascheduler: true
       autotvm: true
       benchmark: true
       tvm_profile: true

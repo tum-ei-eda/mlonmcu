@@ -105,6 +105,15 @@ def components(run):
     }
 
 
+def file_digest(path):
+    """Hash a file-backed artifact without loading an entire trace into memory."""
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def write(run, status):
     """Publish completion only after all artifacts and component state are durable."""
     if run.dir is None or not getattr(run, "checkpoint_enabled", False):
@@ -148,16 +157,22 @@ def write(run, status):
                     blob = run.dir / "checkpoint_artifacts" / digest / Path(artifact.name).name
                     if not blob.is_file():
                         blob.parent.mkdir(parents=True, exist_ok=True)
-                        temporary_blob = blob.with_name(blob.name + ".tmp")
-                        temporary_blob.write_bytes(payload)
-                        temporary_blob.chmod(Path(artifact.path).stat().st_mode & 0o777)
-                        temporary_blob.replace(blob)
+                        exported = run.stage_directory(stage, variant) / artifact.name
+                        # A later stage can already have replaced this filename.
+                        # Only share an inode when it holds this exact version.
+                        if exported.is_file() and not exported.is_symlink() and exported.read_bytes() == payload:
+                            blob.hardlink_to(exported)
+                        else:
+                            temporary_blob = blob.with_name(blob.name + ".tmp")
+                            temporary_blob.write_bytes(payload)
+                            temporary_blob.chmod(Path(artifact.path).stat().st_mode & 0o777)
+                            temporary_blob.replace(blob)
                     item["path"] = str(blob.resolve())
                     item["sha256"] = digest
                 else:
                     item["path"] = str(Path(artifact.path).resolve())
                     if Path(artifact.path).is_file():
-                        item["sha256"] = hashlib.sha256(Path(artifact.path).read_bytes()).hexdigest()
+                        item["sha256"] = file_digest(artifact.path)
                 variants[variant].append(item)
         artifacts[stage.name] = variants
     component_state = {}
@@ -235,11 +250,12 @@ def restore(run, path):
                 if not artifact_path.exists():
                     raise RuntimeError(f"Cannot restore {name}: missing artifact {artifact_path}")
                 expected_digest = item.pop("sha256", None)
-                payload = artifact_path.read_bytes() if artifact_path.is_file() else None
-                if expected_digest is not None and (
-                    payload is None or hashlib.sha256(payload).hexdigest() != expected_digest
-                ):
-                    raise RuntimeError(f"Cannot restore {name}: changed artifact {artifact_path}")
+                is_path = item["fmt"] == ArtifactFormat.PATH.value
+                payload = None if is_path else artifact_path.read_bytes()
+                if expected_digest is not None:
+                    digest = file_digest(artifact_path) if is_path else hashlib.sha256(payload).hexdigest()
+                    if digest != expected_digest:
+                        raise RuntimeError(f"Cannot restore {name}: changed artifact {artifact_path}")
                 item["path"] = artifact_path
                 item["fmt"] = ArtifactFormat(item["fmt"])
                 if item["fmt"] in (ArtifactFormat.TEXT, ArtifactFormat.SOURCE):

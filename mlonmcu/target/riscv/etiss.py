@@ -19,6 +19,7 @@
 """MLonMCU ETISS/Pulpino Target definitions"""
 
 import os
+from contextlib import nullcontext
 import re
 import csv
 import json
@@ -34,6 +35,7 @@ from mlonmcu.target.common import cli
 from mlonmcu.target.metrics import Metrics
 from mlonmcu.target.bench import add_bench_metrics
 
+from .etiss_trace import InstructionTrace
 from .riscv_vext_target import RVVTarget
 
 logger = get_logger()
@@ -85,6 +87,7 @@ class EtissTarget(RVVTarget):
         "enable_xcorevbitmanip": False,
         "enable_xcorevsimd": False,
         "enable_xcorevhwlp": False,
+        "xcorev_seal5": False,
         "extra_int_config": {},
         "extra_bool_config": {},
         "extra_string_config": {},
@@ -127,6 +130,7 @@ class EtissTarget(RVVTarget):
     enable_xcorevbitmanip = cfg(False, cast=str2bool)
     enable_xcorevsimd = cfg(False, cast=str2bool)
     enable_xcorevhwlp = cfg(False, cast=str2bool)
+    xcorev_seal5 = cfg(False, cast=str2bool)
     extra_int_config = cfg({}, cast=str2dict)
     extra_bool_config = cfg({}, cast=str2dict)
     extra_string_config = cfg({}, cast=str2dict)
@@ -134,6 +138,10 @@ class EtissTarget(RVVTarget):
     use_run_helper = cfg(True, cast=str2bool)
     exit_on_loop = cfg(False, cast=str2bool)
     log_pc = cfg(False, cast=str2bool)
+    instruction_log = cfg(None)
+    instruction_scope = cfg("program")
+    keep_instruction_trace = cfg(False, cast=str2bool)
+    trace_directory = None
     log_level = cfg(None, cast=lambda value: int(value) if isinstance(value, str) else value)
     enable_semihosting = cfg(True, cast=str2bool)
     output_path_prefix = cfg("")
@@ -204,19 +212,19 @@ class EtissTarget(RVVTarget):
         required = set()
         if "xcorev" not in exts:
             if self.enable_xcorevmac:
-                required.add("xcvmac")
+                required.add("xcorevmac" if self.xcorev_seal5 else "xcvmac")
             if self.enable_xcorevmem:
-                required.add("xcvmem")
+                required.add("xcorevmem" if self.xcorev_seal5 else "xcvmem")
             if self.enable_xcorevbi:
-                required.add("xcvbi")
+                required.add("xcorevbi" if self.xcorev_seal5 else "xcvbi")
             if self.enable_xcorevalu:
-                required.add("xcvalu")
+                required.add("xcorevalu" if self.xcorev_seal5 else "xcvalu")
             if self.enable_xcorevbitmanip:
-                required.add("xcvbitmanip")
+                required.add("xcorevbitmanip" if self.xcorev_seal5 else "xcvbitmanip")
             if self.enable_xcorevsimd:
-                required.add("xcvsimd")
+                required.add("xcorevsimd" if self.xcorev_seal5 else "xcvsimd")
             if self.enable_xcorevhwlp:
-                required.add("xcvhwlp")
+                required.add("xcorevhwlp" if self.xcorev_seal5 else "xcvhwlp")
         for ext in required:
             if ext not in exts:
                 exts.add(ext)
@@ -228,6 +236,7 @@ class EtissTarget(RVVTarget):
         # attrs.append("+unaligned-scalar-mem")
         # attrs = [x for x in attrs if x != "+c"]
         # attrs.append("-c")
+        # TODO: check xcorev_seal5 & + prefix!
         if self.enable_xcorevmac:
             if "xcorevmac" not in attrs:
                 attrs.append("+xcvmac")
@@ -559,20 +568,25 @@ class EtissTarget(RVVTarget):
                 temp = code
             if handle_exit is not None:
                 temp = handle_exit(temp, out=out)
+            if trace and temp == 0:
+                trace.finish_program(out)
             return temp
 
         artifacts = []
 
-        if self.print_outputs:
-            out_, artifacts_ = self.exec(elf, *args, cwd=directory, live=True, handle_exit=_handle_exit)
-            out += out_
-            artifacts += artifacts_
-        else:
-            out_, artifacts_ = self.exec(
-                elf, *args, cwd=directory, live=False, print_func=lambda *args, **kwargs: None, handle_exit=_handle_exit
+        trace = None
+        if self.instruction_log:
+            trace = InstructionTrace(
+                self.name, self.instruction_log, self.instruction_scope, self.keep_instruction_trace,
+                self.trace_directory or Path(elf).parent,
             )
-            out += out_
-            artifacts += artifacts_
+        with trace or nullcontext():
+            opts = {"consume_line": trace.consume} if trace else {}
+            out, artifacts = self.exec(
+                elf, *args, cwd=directory, live=self.print_outputs, handle_exit=_handle_exit, **opts
+            )
+            if trace:
+                artifacts.extend(trace.finish(out))
         # TODO: get exit code
         exit_code = 0
         metrics = Metrics()

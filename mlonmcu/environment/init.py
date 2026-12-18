@@ -17,6 +17,7 @@
 # limitations under the License.
 #
 import sys
+from shlex import quote
 from pathlib import Path
 import venv
 import os
@@ -66,7 +67,9 @@ def create_venv_directory(base, extras=None, hidden=True):
     activate.write_text(f'export MLONMCU_HOME="{base}"\nsource "{venv_dir / "bin" / "activate"}"\n', encoding="utf-8")
     launcher = base / "mlonmcu"
     launcher.write_text(
-        f'#!/usr/bin/env sh\nexec "{python}" -m mlonmcu.cli.main --home "{base}" "$@"\n', encoding="utf-8"
+        f'#!/usr/bin/env sh\nexport MLONMCU_HOME={quote(str(base))}\n'
+        f'exec {quote(str(python))} -m mlonmcu.cli.main "$@"\n',
+        encoding="utf-8",
     )
     launcher.chmod(0o755)
     print(f"Virtual environment was created in {venv_dir}. Use `source {activate}` or `{launcher}`.")

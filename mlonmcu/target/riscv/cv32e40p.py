@@ -42,6 +42,7 @@ class CV32E40PTarget(RISCVTarget):
 
     DEFAULTS = {"fpu": "none", "atomic": False}  # FIXED
     verilator_executable = required("cv32e40p.verilator_executable")
+    xcorev_seal5 = cfg(False, cast=str2bool)
     enable_xcorevmac = cfg(False, cast=str2bool)
     enable_xcorevmem = cfg(False, cast=str2bool)
     enable_xcorevbi = cfg(False, cast=str2bool)
@@ -57,52 +58,12 @@ class CV32E40PTarget(RISCVTarget):
     @property
     def extensions(self):
         exts = super().extensions
-        required = set()
+        prefix = "xcorev" if self.xcorev_seal5 else "xcv"
         if "xcorev" not in exts:
-            if self.enable_xcorevmac:
-                required.add("xcvmac")
-            if self.enable_xcorevmem:
-                required.add("xcvmem")
-            if self.enable_xcorevbi:
-                required.add("xcvbi")
-            if self.enable_xcorevalu:
-                required.add("xcvalu")
-            if self.enable_xcorevbitmanip:
-                required.add("xcvbitmanip")
-            if self.enable_xcorevsimd:
-                required.add("xcvsimd")
-            if self.enable_xcorevhwlp:
-                required.add("xcvhwlp")
-        for ext in required:
-            if ext not in exts:
-                exts.add(ext)
+            for family in ("mac", "mem", "bi", "alu", "bitmanip", "simd", "hwlp"):
+                if getattr(self, f"enable_xcorev{family}"):
+                    exts.add(prefix + family)
         return exts
-
-    @property
-    def attr(self):
-        attrs = super().attr.split(",")
-        if self.enable_xcorevmac:
-            if "xcorevmac" not in attrs:
-                attrs.append("+xcvmac")
-        if self.enable_xcorevmem:
-            if "xcorevmem" not in attrs:
-                attrs.append("+xcvmem")
-        if self.enable_xcorevbi:
-            if "xcorevbi" not in attrs:
-                attrs.append("+xcvbi")
-        if self.enable_xcorevalu:
-            if "xcorevalu" not in attrs:
-                attrs.append("+xcvalu")
-        if self.enable_xcorevbitmanip:
-            if "xcorevbitmanip" not in attrs:
-                attrs.append("+xcvbitmanip")
-        if self.enable_xcorevsimd:
-            if "xcorevsimd" not in attrs:
-                attrs.append("+xcvsimd")
-        if self.enable_xcorevhwlp:
-            if "xcorevhwlp" not in attrs:
-                attrs.append("+xcvhwlp")
-        return ",".join(attrs)
 
     def exec(self, program, *args, cwd=os.getcwd(), **kwargs):
         """Use target to execute a executable with given arguments"""
@@ -141,7 +102,7 @@ class CV32E40PTarget(RISCVTarget):
             exit_match = re.search(r".* EXIT FAILURE: .*", out)
             if exit_match:
                 exit_code = -1  # any none-zero value
-            else:
+            elif "EXIT SUCCESS" in out:
                 exit_code = 0
         return exit_code
 
@@ -157,6 +118,8 @@ class CV32E40PTarget(RISCVTarget):
 
         def _handle_exit(code, out=None):
             assert out is not None
+            if code:
+                return code
             temp = self.parse_exit(out)
             if temp is None:
                 temp = code

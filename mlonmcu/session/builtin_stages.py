@@ -267,6 +267,9 @@ class RunStage(Stage):
                 run._flash_parent = None
             execution = run.target_platform.preflashed() if preflashed else nullcontext()
             with execution:
+                # The simulator working directory is temporary. Stream retained logs directly to the run.
+                if hasattr(run.target, "trace_directory"):
+                    run.target.trace_directory = run.stage_directory(context.key, name)
                 outputs = run.target.generate_artifacts(program.path)
             parent = (context.source("program"), name)
             flashed = getattr(run, "_flash_parent", None)

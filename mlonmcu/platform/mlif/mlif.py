@@ -18,7 +18,10 @@
 #
 """MLIF Platform"""
 
+import json
 import os
+import shlex
+import shutil
 import tempfile
 from typing import Tuple
 from pathlib import Path
@@ -64,7 +67,6 @@ class MlifPlatform(CompilePlatform, TargetPlatform):
             "xpulp",
             "memgraph_llvm_cdfg",
             "llvm_basic_block_sections",
-            "global_isel",
             "set_inputs",
             "get_outputs",
             "memgraph_llvm_cdfg",
@@ -113,14 +115,19 @@ class MlifPlatform(CompilePlatform, TargetPlatform):
     skip_check = cfg(False, cast=str2bool)
     fail_on_error = cfg(False, cast=str2bool)
     mem_only = cfg(False, cast=str2bool)
+    keep_build_dir = cfg(False, cast=str2bool)
+    generate_map = cfg(True, cast=str2bool)
+    generate_dump = cfg(True, cast=str2bool)
+    generate_srcdump = cfg(True, cast=str2bool)
     debug_symbols = cfg(False, cast=str2bool)
     verbose_makefile = cfg(False, cast=str2bool)
     lto = cfg(False, cast=str2bool)
     slim_cpp = cfg(True, cast=str2bool)
     garbage_collect = cfg(True, cast=str2bool)
     strip_strings = cfg(False, cast=str2bool)
-    global_isel = cfg(False, cast=str2bool)
+    global_isel = cfg(None, cast=str2bool)
     llvm_tune = cfg(None)
+    llvm_unaligned_scalar_mem = cfg(False, cast=str2bool)  # RISC-V targets supporting unaligned scalar accesses
     llvm_post_misched = cfg(None, cast=lambda value: None if value is None else str2bool(value))
     extend_attrs = cfg(False, cast=str2bool)
     OPTIONAL = {"llvm.install_dir", "srecord.install_dir", "iree.install_dir", "cmake.exe"}
@@ -224,6 +231,18 @@ class MlifPlatform(CompilePlatform, TargetPlatform):
                 logger.info("Temporary build directory: %s", self.build_dir)
         self.build_dir.mkdir(exist_ok=True)
         return self.build_dir
+
+    def cleanup_build_dir(self, run_dir, retained_paths):
+        """Keep shared directories, symlinks and path-backed artifacts intact."""
+        if self.keep_build_dir or self.config.get("build_dir") or not self.build_dir:
+            return
+        root = Path(run_dir) / "mlif"
+        if self.build_dir != root or root.is_symlink() or not root.is_dir() or root.is_mount():
+            return
+        if any(Path(path).resolve().is_relative_to(root.resolve()) for path in retained_paths):
+            logger.warning("Keeping MLIF build directory with referenced artifacts: %s", root)
+            return
+        shutil.rmtree(root)
 
     def create_target(self, name):
         assert name in self.get_supported_targets(), f"{name} is not a valid MLIF target"
@@ -353,6 +372,9 @@ class MlifPlatform(CompilePlatform, TargetPlatform):
 
     def get_definitions(self):
         definitions = self.definitions
+        definitions["MLONMCU_LINKER_MAP"] = self.generate_map
+        definitions["MLONMCU_ASMDUMP"] = self.generate_dump
+        definitions["MLONMCU_SRCDUMP"] = self.generate_srcdump
         definitions["TEMPLATE"] = self.template
         if self.template_version:
             definitions["TEMPLATE_VERSION"] = self.template_version
@@ -370,6 +392,8 @@ class MlifPlatform(CompilePlatform, TargetPlatform):
             assert llvm_dir.is_dir(), f"llvm.install_dir does not exist: {llvm_dir}"
             definitions["LLVM_DIR"] = llvm_dir
             compile_flags = []
+            if self.llvm_unaligned_scalar_mem:
+                compile_flags.append("-mno-scalar-strict-align")
             if self.llvm_tune:
                 compile_flags.append(f"-mtune={self.llvm_tune}")
             if self.llvm_post_misched is not None:
@@ -494,7 +518,7 @@ class MlifPlatform(CompilePlatform, TargetPlatform):
                 assert len(artifacts) == 1
                 model_support_artifact = artifacts[0]
                 model_support_file = self.build_dir / model_support_artifact.name
-                model_support_artifact.export(model_support_file)
+                model_support_file.write_text(model_support_artifact.content, encoding="utf-8")
                 self.definitions["MODEL_SUPPORT_FILE"] = model_support_file
         if not isinstance(src, Path):
             src = Path(src)
@@ -547,6 +571,19 @@ class MlifPlatform(CompilePlatform, TargetPlatform):
         )
         return out, artifacts
 
+    def _selector_artifacts(self, database):
+        """Preserve compiler-launcher diagnostics with unambiguous per-command names."""
+        root = self.build_dir.resolve()
+        for index, command in enumerate(json.loads(database)):
+            args = command.get("arguments") or shlex.split(command["command"])
+            if "-o" not in args:
+                continue
+            obj = Path(command["directory"]) / args[args.index("-o") + 1]
+            trace = Path(str(obj) + ".isel.json")
+            if trace.resolve().is_relative_to(root) and trace.is_file():
+                yield Artifact(f"{index:05d}-{trace.name}", content=trace.read_text(), fmt=ArtifactFormat.TEXT,
+                               flags=("isel",))
+
     def generate(self, src, target, model=None) -> Tuple[dict, dict]:
         # TODO: fix timeouts
         if self.validate_outputs:
@@ -590,21 +627,21 @@ class MlifPlatform(CompilePlatform, TargetPlatform):
                 data = handle.read()
                 artifact = Artifact("generic_mlonmcu.path", content=data, fmt=ArtifactFormat.TEXT)
                 artifacts.insert(1, artifact)
-        if map_file.is_file():
+        if self.generate_map and map_file.is_file():
             with open(map_file, "r") as handle:
                 data = handle.read()
                 is_llvm_map = self.toolchain == "llvm" and self.fuse_ld != "ld"
                 map_type = "lld" if is_llvm_map else "ld"
                 artifact = Artifact("generic_mlonmcu.map", content=data, fmt=ArtifactFormat.TEXT, flags=(map_type,))
                 artifacts.append(artifact)
-        if asmdump_file.is_file():
+        if self.generate_dump and asmdump_file.is_file():
             with open(asmdump_file, "r") as handle:
                 data = handle.read()
                 artifact = Artifact(
                     "generic_mlonmcu.dump", content=data, fmt=ArtifactFormat.TEXT, flags=(self.toolchain,)
                 )
                 artifacts.append(artifact)
-        if srcdump_file.is_file():
+        if self.generate_srcdump and srcdump_file.is_file():
             with open(srcdump_file, "r") as handle:
                 data = handle.read()
                 artifact = Artifact(
@@ -618,6 +655,10 @@ class MlifPlatform(CompilePlatform, TargetPlatform):
                     "compile_commands.json", content=data, fmt=ArtifactFormat.TEXT, flags=(self.toolchain,)
                 )
                 artifacts.append(artifact)
+            artifacts.extend(self._selector_artifacts(data))
+        dataset = self.definitions.get("POLYBENCH_DATASET")
+        if dataset:
+            artifacts.append(Artifact("polybench_dataset.txt", content=dataset + "\n", fmt=ArtifactFormat.TEXT))
         metrics = self.get_metrics(elf_file)
         stdout_artifact = Artifact(
             "mlif_out.log", content=out, fmt=ArtifactFormat.TEXT

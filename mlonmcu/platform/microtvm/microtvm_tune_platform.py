@@ -18,6 +18,11 @@
 #
 """MicroTVM Tune Platform"""
 
+import json
+from pathlib import Path
+
+from mlonmcu.setup import utils
+from mlonmcu.flow.tvm.backend.python_utils import prepare_python_environment
 from mlonmcu.config import cfg, str2bool
 from .microtvm_target_platform import MicroTvmTargetPlatform
 from ..tvm.tvm_tune_platform import TvmTunePlatform
@@ -39,6 +44,20 @@ class MicroTvmTunePlatform(TvmTunePlatform, MicroTvmTargetPlatform):
         return self.invoke_tvmc_micro("tune", *all_args, target=target, list_options=list_options, **kwargs)
 
     def invoke_tvmc_tune(self, *args, target=None, **kwargs):
+        if "--enable-metascheduler" in args and target.name == "microtvm_cv32e40p":
+            env = prepare_python_environment(self.tvm_pythonpath, self.tvm_build_dir, self.tvm_configs_dir)
+            target.update_environment(env)
+            return utils.python(
+                Path(__file__).with_name("microtvm_metaschedule.py"),
+                "--template-dir",
+                target.template_path,
+                "--project-options",
+                json.dumps(target.get_project_options(), default=str),
+                *args,
+                env=env,
+                live=self.print_outputs,
+                **kwargs,
+            )
         return self.invoke_tvmc_micro_tune(*args, target=target, **kwargs)
 
     def _tune_model(self, model_path, backend, target):

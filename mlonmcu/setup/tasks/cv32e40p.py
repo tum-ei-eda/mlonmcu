@@ -106,3 +106,14 @@ def build_cv32e40p(
     context.cache["cv32e40p.install_dir"] = installDir
     context.cache["cv32e40p.verilator_executable"] = exe
     context.export_paths.add(installDir)
+
+
+@Tasks.provides(["microtvm_cv32e40p.template"])
+@Tasks.validate(lambda context, params=None: context.environment.has_target("microtvm_cv32e40p"))
+@Tasks.register(category=TaskType.TARGET)
+def clone_microtvm_cv32e40p(context, params=None, rebuild=False, verbose=False, threads=1):
+    """Fetch the CV32E40P RPC simulator and firmware project template."""
+    src = context.environment.paths["deps"].path / "src" / "microtvm_cv32e40p"
+    if rebuild or not utils.is_populated(src):
+        utils.clone_wrapper(context.environment.repos["microtvm_cv32e40p"], src, refresh=rebuild)
+    context.cache["microtvm_cv32e40p.template"] = src / "template_project"

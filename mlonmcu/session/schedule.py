@@ -304,6 +304,9 @@ def _process_pickable(run_initializers, until, skip, export, context, runs_dir, 
         if not (run.dir / "checkpoint.json").exists():
             write(run, "ready")
         run_initializer.save(run.dir / "initializer.yml")
+        if getattr(run_initializer, "_monitor", None):
+            run._monitor = run_initializer._monitor
+            run._monitor.plan(run, until)
         used_stages = _used_stages([run], until)
         assert skip is None
         run_skip = [stage for stage in run.pipeline.stages if stage not in used_stages]
@@ -558,6 +561,7 @@ class SessionScheduler:
         prefix: Optional[str] = None,
         runs_dir: Optional[Path] = None,
         session=None,  # TODO: typing
+        monitor=None,
     ):
         self.runs = runs
         self.results = [
@@ -566,6 +570,7 @@ class SessionScheduler:
         self.until = stage_key(until)
         self.per_stage = per_stage
         self.progress = progress
+        self.monitor = monitor
         self.executor = executor
         self.num_workers = num_workers
         self.num_workers_per_stage = num_workers_per_stage
@@ -688,6 +693,9 @@ class SessionScheduler:
 
     def _join_futures(self, pbar):
         """Helper function to collect all worker threads."""
+        # Process pools can fork on first submission. Start sampling only after dispatch.
+        if self.monitor:
+            self.monitor.start_sampling()
         for f in concurrent.futures.as_completed(self._futures):
             res = None
             failing = False
@@ -706,6 +714,9 @@ class SessionScheduler:
             if failing:
                 assert batch_res is None
                 self.num_failures += len(run_idxs)
+                if self.monitor:
+                    for idx in run_idxs:
+                        self.monitor.log.emit("failed", run=idx, stage="worker")
                 failed_stage = None
                 if failed_stage in self.stage_failures:
                     self.stage_failures[failed_stage] += run_idxs
@@ -733,6 +744,11 @@ class SessionScheduler:
                     else:
                         assert False, "Should not be used?"
                     run = self.runs[run_index]
+                    if self.monitor:
+                        if res.failing:
+                            self.monitor.log.emit("failed", run=run_index, stage=res.failed_stage)
+                        elif not self.per_stage:
+                            self.monitor.log.emit("passed", run=run_index)
                     if res.failing:
                         self.num_failures += 1
                         failed_stage = stage_key(run.next_stage).name if isinstance(run, Run) else None  # TODO
@@ -792,6 +808,13 @@ class SessionScheduler:
         if self.use_init_stage:
             self.initialize(context)
 
+        if self.monitor:
+            for run in self.runs:
+                if isinstance(run, Run):
+                    self.monitor.log.plan(run, self.until)
+                if self.executor in ("thread_pool", "process_pool"):
+                    run._monitor = self.monitor.log
+            self.monitor.log.emit("phase", name="processing")
         run_it = [*self.runs]
         if self.shuffle:
             run_it = sorted(run_it, key=lambda _: random.random())
@@ -877,6 +900,10 @@ class SessionScheduler:
                     self._future_batch_idx[f] = b
                     self._batch_run_idxs[b] = idxs
                 self._join_futures(pbar)
+        if self.monitor and self.per_stage:
+            for run, result in zip(self.runs, self.results):
+                if result and not result.failing:
+                    self.monitor.log.emit("passed", run=run.idx)
         return self.runs, self.results
         # return num_failures == 0
 

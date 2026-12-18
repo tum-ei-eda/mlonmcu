@@ -114,7 +114,18 @@ def record_command(args, context, session):
         return
     if previous:
         options = merge_options(previous["options"], args)
-        for name in ("parallel", "parallel_per_stage", "progress", "noop", "verbose", "quiet", "docker"):
+        for name in (
+            "parallel",
+            "parallel_per_stage",
+            "progress",
+            "monitor",
+            "monitor_disk",
+            "monitor_interval",
+            "noop",
+            "verbose",
+            "quiet",
+            "docker",
+        ):
             options[name] = getattr(args, name)
         cwd = previous["cwd"]
     else:

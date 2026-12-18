@@ -992,13 +992,18 @@ class Run(Configurable):
             self.failing = False
             self.reason = None
             self.failed_stage = None
+            monitor = getattr(self, "_monitor", None)
             try:
                 from .checkpoint import write
 
+                if monitor:
+                    monitor.emit("start", run=self.idx, stage=stage.name)
                 self.invalidate_from(stage)
                 write(self, "running")
                 result = self._execute_stage(stage)
                 write(self, "complete")
+                if monitor:
+                    monitor.emit("complete", run=self.idx, stage=stage.name)
                 self._cleanup_scratch(stage)
                 return result
             except Exception as exc:
@@ -1008,6 +1013,8 @@ class Run(Configurable):
                 self.failed_stage = stage.name
                 from .checkpoint import write
 
+                if monitor:
+                    monitor.emit("failed", run=self.idx, stage=stage.name)
                 write(self, "failed")
                 self._cleanup_scratch(stage, failed=True)
                 raise

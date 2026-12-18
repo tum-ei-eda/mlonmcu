@@ -226,6 +226,7 @@ class Session(Configurable):
         export=False,
         context=None,
         noop=False,
+        monitor=None,
     ):
         """Process a runs in this session until a given stage."""
 
@@ -277,6 +278,7 @@ class Session(Configurable):
             batch_size=self.batch_size,
             parallel_jobs=self.parallel_jobs,
             remote_config=remote_config,
+            monitor=monitor,
         )
         if noop:
             logger.info(self.prefix + "Skipping processing of runs")
@@ -286,6 +288,8 @@ class Session(Configurable):
             return True
 
         self.runs, self.results = scheduler.process(export=export, context=context)
+        if monitor:
+            monitor.log.emit("phase", name="postprocessing")
         if not self._warned_unused_config:
             tracker = ConfigTracker()
             for result in self.results:
@@ -295,6 +299,8 @@ class Session(Configurable):
         report = self.get_reports(results=self.results)
         scheduler.print_summary()
         report = scheduler.postprocess(report, dest=self.dir, context=context)
+        if monitor:
+            monitor.log.emit("phase", name="exporting")
         report_file = Path(self.dir) / f"report.{self.report_fmt}"
         report.export(report_file)
         results_dir = context.environment.paths["results"].path
